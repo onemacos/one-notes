@@ -224,6 +224,9 @@ fun AppleNotesApp() {
     var ourReplicaUuid by remember { mutableStateOf<ByteArray?>(null) }
     var lastSavedHint by remember { mutableStateOf<String?>(null) }
     var lastSavedAtMs by remember { mutableStateOf<Long?>(null) }
+    // Attachment records to delete from iCloud once the note text without
+    // their anchors has saved successfully.
+    val pendingAttachmentDeletes = remember { mutableListOf<String>() }
     val scope = rememberCoroutineScope()
 
     // First-launch alpha disclaimer. Block all app behaviour behind this — we
@@ -485,7 +488,11 @@ fun AppleNotesApp() {
             onFetchAsset = { url ->
                 AppleNotesClient(httpClient, s.session).fetchAssetBytes(url)
             },
+            onQueueAttachmentDelete = { rn -> pendingAttachmentDeletes += rn },
             onBack = {
+                // A deletion whose note save never landed must not remove the
+                // attachment from iCloud.
+                pendingAttachmentDeletes.clear()
                 // Restore the cached list instantly. No network round trip —
                 // `notesCache` was patched in place when we saved, so the snippet
                 // for the just-edited note already reflects our changes.
@@ -641,6 +648,15 @@ fun AppleNotesApp() {
                             else -> current
                         }
                         lastSavedAtMs = System.currentTimeMillis()
+                        // The note no longer references these attachments —
+                        // remove their files from iCloud too (best effort).
+                        val toDelete = pendingAttachmentDeletes.toList()
+                        pendingAttachmentDeletes.clear()
+                        for (rn in toDelete) {
+                            runCatching { client.deleteAttachment(rn) }
+                                .onSuccess { Log.i(TAG, "deleted attachment $rn ($it records)") }
+                                .onFailure { Log.w(TAG, "attachment $rn: iCloud cleanup failed", it) }
+                        }
                     } catch (e: Throwable) {
                         Log.e(TAG, "save failed", e)
                         // Never throw away what the user typed: stay in (or
@@ -781,6 +797,7 @@ private fun NoteDetailScreen(
     lastSavedAtMs: Long? = null,
     onHintShown: () -> Unit = {},
     onFetchAttachment: (suspend (String) -> NoteRecord?)? = null,
+    onQueueAttachmentDelete: (String) -> Unit = {},
     onFetchAsset: (suspend (String) -> ByteArray?)? = null,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1025,6 +1042,22 @@ private fun NoteDetailScreen(
         else -> null
     }
 
+    // Remove the U+FFFC that anchors an attachment and save — the same text
+    // edit iCloud.com makes; the attachment's iCloud records are deleted once
+    // that save lands. Used from both the reader and the editor.
+    val deleteAttachmentAt: (Int, String?) -> Unit = { bodyIdx, attName ->
+        val skip = if (titleIsAttachment) 0
+            else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
+            else titleDraft.length
+        val fullPos = bodyIdx + skip
+        if (fullPos in fullBodyForSave.indices && fullBodyForSave[fullPos] == '\uFFFC') {
+            val newFull = fullBodyForSave.removeRange(fullPos, fullPos + 1)
+            val newSpans = removeCharFromSpans(spansDraft, fullPos)
+            attName?.let(onQueueAttachmentDelete)
+            onSave(newFull, false, false, newSpans)
+        }
+    }
+
     Scaffold(
         modifier = Modifier.imePadding(),
         containerColor = paper,
@@ -1169,19 +1202,7 @@ private fun NoteDetailScreen(
                         attrSpans = bodyAttrSpans,
                         attachmentContent = attachmentCache.value,
                         fallbackAttachmentNames = noteAttachmentNames,
-                        onDeleteAttachment = { bodyIdx ->
-                            // Remove the U+FFFC that anchors the attachment and
-                            // save — the same text edit iCloud.com makes.
-                            val skip = if (titleIsAttachment) 0
-                                else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
-                                else titleDraft.length
-                            val fullPos = bodyIdx + skip
-                            if (fullPos in fullBodyForSave.indices && fullBodyForSave[fullPos] == '\uFFFC') {
-                                val newFull = fullBodyForSave.removeRange(fullPos, fullPos + 1)
-                                val newSpans = removeCharFromSpans(spansDraft, fullPos)
-                                onSave(newFull, false, false, newSpans)
-                            }
-                        },
+                        onDeleteAttachment = deleteAttachmentAt,
                         onTap = {
                             viewMode = false
                             focusBodyWhenReady = true
@@ -1198,6 +1219,23 @@ private fun NoteDetailScreen(
                             onSave(fullBodyForSave, false, false, spansDraft)
                         },
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                } else if (bodyDraft.text.contains('\uFFFC')) {
+                    // Editing a note that has attachments: text runs are
+                    // editable fields and images/drawings stay visible (and
+                    // selectable) between them instead of turning into ⧉.
+                    AttachmentAwareEditor(
+                        value = bodyDraft,
+                        onValueChange = { bodyDraft = it },
+                        spans = bodyAttrSpans,
+                        attachmentContent = attachmentCache.value,
+                        fallbackAttachmentNames = noteAttachmentNames,
+                        firstFieldFocus = bodyFocus,
+                        onFocusChange = { focused ->
+                            bodyFocused = focused
+                            if (focused) editSession = true
+                        },
+                        onDeleteAttachment = deleteAttachmentAt,
                     )
                 } else {
                     BasicTextField(
@@ -1438,7 +1476,7 @@ private fun FormattedNoteBody(
     attrSpans: List<NoteBodyEditor.AttrSpan>,
     attachmentContent: Map<String, AttachmentContent> = emptyMap(),
     fallbackAttachmentNames: List<String> = emptyList(),
-    onDeleteAttachment: ((bodyIndex: Int) -> Unit)? = null,
+    onDeleteAttachment: ((bodyIndex: Int, attachmentRecordName: String?) -> Unit)? = null,
     onTap: () -> Unit,
     onToggleCheckbox: ((paragraphCharStart: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1529,7 +1567,7 @@ private fun FormattedNoteBody(
                     AttachmentBlock(
                         shownSpan, content,
                         loading = name != null && content == null,
-                        onDelete = onDeleteAttachment?.let { cb -> { cb(objPos) } },
+                        onDelete = onDeleteAttachment?.let { cb -> { cb(objPos, name) } },
                     )
                     segStart = oi + 1
                 }
@@ -2585,4 +2623,135 @@ internal fun removeCharFromSpans(spans: List<NoteBodyEditor.AttrSpan>, pos: Int)
         start = end
     }
     return out
+}
+
+/** One piece of a body being edited: an editable text run or an attachment. */
+internal sealed class EditBlock {
+    /** Editable text [start, end). [glue] is inserted before typed text (e.g. "\n" after a trailing image). */
+    data class TextRun(val start: Int, val end: Int, val glue: String = "") : EditBlock()
+    /** Attachment anchored at [pos] (U+FFFC); the block swallows adjacent newlines [start, end). */
+    data class Obj(val pos: Int, val start: Int, val end: Int, val ordinal: Int) : EditBlock()
+}
+
+internal fun splitAroundAttachments(text: String): List<EditBlock> {
+    val out = mutableListOf<EditBlock>()
+    var prevEnd = 0
+    var ordinal = 0
+    for (p in text.indices) {
+        if (text[p] != '\uFFFC') continue
+        val start = if (p > prevEnd && text[p - 1] == '\n') p - 1 else p
+        val end = if (p + 1 < text.length && text[p + 1] == '\n') p + 2 else p + 1
+        if (start > prevEnd) out += EditBlock.TextRun(prevEnd, start)
+        out += EditBlock.Obj(p, start, end, ordinal++)
+        prevEnd = end
+    }
+    // Always leave a field after the last attachment so the user can type below it.
+    val glue = if (prevEnd == text.length && text.isNotEmpty() && text.last() != '\n') "\n" else ""
+    out += EditBlock.TextRun(prevEnd, text.length, glue)
+    return out
+}
+
+/** Slice an AttrSpan list (covering the whole body) to the range [start, end). */
+private fun sliceSpans(spans: List<NoteBodyEditor.AttrSpan>, start: Int, end: Int): List<NoteBodyEditor.AttrSpan> {
+    val out = mutableListOf<NoteBodyEditor.AttrSpan>()
+    var pos = 0
+    for (sp in spans) {
+        val s0 = maxOf(pos, start)
+        val e0 = minOf(pos + sp.length, end)
+        if (e0 > s0) out += sp.copy(length = e0 - s0)
+        pos += sp.length
+        if (pos >= end) break
+    }
+    return out
+}
+
+@Composable
+private fun AttachmentAwareEditor(
+    value: androidx.compose.ui.text.input.TextFieldValue,
+    onValueChange: (androidx.compose.ui.text.input.TextFieldValue) -> Unit,
+    spans: List<NoteBodyEditor.AttrSpan>,
+    attachmentContent: Map<String, AttachmentContent>,
+    fallbackAttachmentNames: List<String>,
+    firstFieldFocus: FocusRequester,
+    onFocusChange: (Boolean) -> Unit,
+    onDeleteAttachment: (Int, String?) -> Unit,
+) {
+    val text = value.text
+    val blocks = remember(text) { splitAroundAttachments(text) }
+    val perChar = remember(text, spans) { NoteBodyEditor.expandSpansToChars(text, spans) }
+    var focusedBlock by remember { mutableStateOf(-1) }
+    val firstTextIdx = blocks.indexOfFirst { it is EditBlock.TextRun }
+    val lastIdx = blocks.lastIndex
+    Column(Modifier.fillMaxWidth()) {
+        blocks.forEachIndexed { bi, block ->
+            when (block) {
+                is EditBlock.Obj -> {
+                    val sp = perChar.getOrNull(block.pos)
+                    val name = sp?.attachmentRecordName?.takeIf { sp.isAttachment }
+                        ?: fallbackAttachmentNames.getOrNull(block.ordinal)
+                    val content = name?.let { attachmentContent[it] }
+                    val shown = if (sp?.isAttachment == true && sp.attachmentRecordName != null) sp
+                        else NoteBodyEditor.AttrSpan(
+                            length = 1,
+                            style = NoteBodyEditor.ParagraphStyle.BODY,
+                            isAttachment = true,
+                            attachmentRecordName = name,
+                            attachmentType = sp?.attachmentType ?: (content as? AttachmentContent.Generic)?.mime,
+                        )
+                    val pos = block.pos
+                    AttachmentBlock(
+                        shown, content,
+                        loading = name != null && content == null,
+                        onDelete = { onDeleteAttachment(pos, name) },
+                    )
+                }
+                is EditBlock.TextRun -> {
+                    val segText = text.substring(block.start, block.end)
+                    fun toLocal(i: Int) = (i - block.start).coerceIn(0, segText.length)
+                    val localSel = androidx.compose.ui.text.TextRange(
+                        toLocal(value.selection.start), toLocal(value.selection.end),
+                    )
+                    val localComp = value.composition?.takeIf {
+                        focusedBlock == bi && it.start >= block.start && it.end <= block.end
+                    }?.let { androidx.compose.ui.text.TextRange(it.start - block.start, it.end - block.start) }
+                    val local = androidx.compose.ui.text.input.TextFieldValue(segText, localSel, localComp)
+                    val transformation = remember(spans, block.start, block.end) {
+                        FormattingVisualTransformation(sliceSpans(spans, block.start, block.end))
+                    }
+                    BasicTextField(
+                        value = local,
+                        onValueChange = { v ->
+                            val glue = if (v.text.isNotEmpty()) block.glue else ""
+                            val newText = text.substring(0, block.start) + glue + v.text + text.substring(block.end)
+                            val off = block.start + glue.length
+                            onValueChange(
+                                androidx.compose.ui.text.input.TextFieldValue(
+                                    newText,
+                                    androidx.compose.ui.text.TextRange(v.selection.start + off, v.selection.end + off),
+                                    v.composition?.let { androidx.compose.ui.text.TextRange(it.start + off, it.end + off) },
+                                ),
+                            )
+                        },
+                        visualTransformation = transformation,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (bi == lastIdx) Modifier.heightIn(min = 120.dp) else Modifier)
+                            .then(if (bi == firstTextIdx) Modifier.focusRequester(firstFieldFocus) else Modifier)
+                            .onFocusChanged {
+                                if (it.isFocused) {
+                                    focusedBlock = bi
+                                    onFocusChange(true)
+                                } else if (focusedBlock == bi) {
+                                    focusedBlock = -1
+                                    onFocusChange(false)
+                                }
+                            },
+                    )
+                }
+            }
+        }
+    }
 }

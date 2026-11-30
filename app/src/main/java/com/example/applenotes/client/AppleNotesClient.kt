@@ -340,6 +340,44 @@ class AppleNotesClient(
         response.body<ByteArray>()
     }.getOrNull()
 
+    /**
+     * Permanently delete an attachment's iCloud records — the Attachment
+     * itself plus the picture records it owns (Media, preview / fallback
+     * images) — so the file stops using iCloud storage. Call only AFTER the
+     * note text no longer contains the attachment's U+FFFC anchor.
+     * Returns how many records were deleted.
+     */
+    suspend fun deleteAttachment(attachmentRecordName: String): Int {
+        val att = lookupNote(attachmentRecordName)
+        val owned = AttachmentAssets.references(att.rawFields)
+            .filter { AttachmentAssets.isPictureRef(it.field) }
+            .map { it.recordName }
+            .distinct()
+            .filter { it != attachmentRecordName }
+        val records = listOf(att) + owned.mapNotNull { rn -> runCatching { lookupNote(rn) }.getOrNull() }
+        val payload: JsonObject = buildJsonObject {
+            put("zoneID", buildJsonObject { put("zoneName", "Notes") })
+            putJsonArray("operations") {
+                for (r in records) {
+                    add(buildJsonObject {
+                        put("operationType", "forceDelete")
+                        put("record", buildJsonObject {
+                            put("recordName", r.recordName)
+                            r.recordType?.let { put("recordType", it) }
+                            r.recordChangeTag?.let { put("recordChangeTag", it) }
+                        })
+                    })
+                }
+            }
+        }
+        Log.i(TAG, "deleteAttachment: ${records.map { "${it.recordType}:${it.recordName}" }}")
+        val (status, raw) = postJson("/records/modify", payload)
+        Log.i(TAG, "deleteAttachment response: HTTP $status body[0..400]=${raw.take(400)}")
+        if (status !in 200..299) error("CloudKit deleteAttachment HTTP $status: ${raw.take(400)}")
+        val parsed = LENIENT_JSON.decodeFromString(QueryResponse.serializer(), raw)
+        return parsed.records.orEmpty().count { it.serverErrorCode == null }
+    }
+
     suspend fun deleteNote(recordName: String, recordChangeTag: String): String {
         val payload: JsonObject = buildJsonObject {
             put("zoneID", buildJsonObject { put("zoneName", "Notes") })
