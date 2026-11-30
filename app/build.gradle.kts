@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.applenotes"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.0.2"
+        versionCode = 3
+        versionName = "0.1.0-beta.1"
     }
 
     signingConfigs {
@@ -32,13 +32,28 @@ android {
             keyAlias = "notes-of-fruit"
             keyPassword = "notesoffruit"
         }
+        // Private release key, supplied by CI from GitHub secrets
+        // (NOTES_ONE_KEYSTORE_B64 → file, plus passwords). The committed
+        // alpha key above is public, so anyone could sign a look-alike
+        // update with it; real releases must use this one when available.
+        val ksPath = System.getenv("NOTES_ONE_KEYSTORE_PATH")
+        if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+            create("releasePrivate") {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("NOTES_ONE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("NOTES_ONE_KEY_ALIAS") ?: "notes-one"
+                keyPassword = System.getenv("NOTES_ONE_KEY_PASSWORD")
+                    ?: System.getenv("NOTES_ONE_KEYSTORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("releaseAlpha")
+            signingConfig = signingConfigs.findByName("releasePrivate")
+                ?: signingConfigs.getByName("releaseAlpha")
         }
     }
     compileOptions {
