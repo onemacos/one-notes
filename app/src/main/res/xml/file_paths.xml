@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only the temp folder used for copy/share of note images is exposed. -->
+<paths>
+    <cache-path name="shared_images" path="shared_images/" />
+</paths>

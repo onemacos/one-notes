@@ -130,6 +130,8 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.IosShare
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.ui.focus.onFocusChanged
@@ -1167,6 +1169,19 @@ private fun NoteDetailScreen(
                         attrSpans = bodyAttrSpans,
                         attachmentContent = attachmentCache.value,
                         fallbackAttachmentNames = noteAttachmentNames,
+                        onDeleteAttachment = { bodyIdx ->
+                            // Remove the U+FFFC that anchors the attachment and
+                            // save — the same text edit iCloud.com makes.
+                            val skip = if (titleIsAttachment) 0
+                                else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
+                                else titleDraft.length
+                            val fullPos = bodyIdx + skip
+                            if (fullPos in fullBodyForSave.indices && fullBodyForSave[fullPos] == '\uFFFC') {
+                                val newFull = fullBodyForSave.removeRange(fullPos, fullPos + 1)
+                                val newSpans = removeCharFromSpans(spansDraft, fullPos)
+                                onSave(newFull, false, false, newSpans)
+                            }
+                        },
                         onTap = {
                             viewMode = false
                             focusBodyWhenReady = true
@@ -1423,6 +1438,7 @@ private fun FormattedNoteBody(
     attrSpans: List<NoteBodyEditor.AttrSpan>,
     attachmentContent: Map<String, AttachmentContent> = emptyMap(),
     fallbackAttachmentNames: List<String> = emptyList(),
+    onDeleteAttachment: ((bodyIndex: Int) -> Unit)? = null,
     onTap: () -> Unit,
     onToggleCheckbox: ((paragraphCharStart: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1509,7 +1525,12 @@ private fun FormattedNoteBody(
                             attachmentRecordName = name,
                             attachmentType = sp?.attachmentType ?: (content as? AttachmentContent.Generic)?.mime,
                         )
-                    AttachmentBlock(shownSpan, content, loading = name != null && content == null)
+                    val objPos = oi
+                    AttachmentBlock(
+                        shownSpan, content,
+                        loading = name != null && content == null,
+                        onDelete = onDeleteAttachment?.let { cb -> { cb(objPos) } },
+                    )
                     segStart = oi + 1
                 }
                 if (segStart < paraEnd) {
@@ -1646,10 +1667,15 @@ private fun FormattedNoteBody(
 }
 
 @Composable
-private fun AttachmentBlock(span: NoteBodyEditor.AttrSpan, content: AttachmentContent?, loading: Boolean = false) {
+private fun AttachmentBlock(
+    span: NoteBodyEditor.AttrSpan,
+    content: AttachmentContent?,
+    loading: Boolean = false,
+    onDelete: (() -> Unit)? = null,
+) {
     when (content) {
         is AttachmentContent.Table -> TableGridView(content.grid)
-        is AttachmentContent.Image -> ImageView(content)
+        is AttachmentContent.Image -> ImageView(content, onDelete)
         is AttachmentContent.Generic -> AttachmentPlaceholder(
             span.copy(attachmentType = span.attachmentType ?: content.mime),
             diag = content.diag,
@@ -1720,26 +1746,80 @@ private fun Modifier.androidxBorder(
 )
 
 @Composable
-private fun ImageView(content: AttachmentContent.Image) {
+private fun ImageView(content: AttachmentContent.Image, onDelete: (() -> Unit)? = null) {
     val bitmap = remember(content.bytes) { decodeScaledBitmap(content.bytes, maxSide = 2048) }
     if (bitmap != null) {
+        val context = androidx.compose.ui.platform.LocalContext.current
         val shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp)
-        androidx.compose.foundation.Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = if (content.isDrawing) "Drawing" else "Image attachment",
-            contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp)
-                .clip(shape)
-                // Pencil drawings are dark ink on transparency — give them a
-                // paper-white canvas so they stay visible in dark mode.
-                .background(
-                    color = if (content.isDrawing) androidx.compose.ui.graphics.Color.White
-                        else MaterialTheme.colorScheme.surfaceVariant,
-                    shape = shape,
-                ),
-        )
+        // Tapping an image selects it (instead of dropping into the text
+        // editor, where images can't be shown) and opens the actions menu.
+        var selected by remember { mutableStateOf(false) }
+        var confirmDelete by remember { mutableStateOf(false) }
+        androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            androidx.compose.foundation.Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = if (content.isDrawing) "Drawing" else "Image attachment",
+                contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    // Pencil drawings are dark ink on transparency — give them a
+                    // paper-white canvas so they stay visible in dark mode.
+                    .background(
+                        color = if (content.isDrawing) androidx.compose.ui.graphics.Color.White
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                        shape = shape,
+                    )
+                    .then(
+                        if (selected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, shape)
+                        else Modifier,
+                    )
+                    .clickable { selected = true },
+            )
+            DropdownMenu(
+                expanded = selected,
+                onDismissRequest = { selected = false },
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Copy") },
+                    trailingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null) },
+                    onClick = { selected = false; ImageActions.copy(context, content.bytes) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Save to Photos") },
+                    trailingIcon = { Icon(Icons.Outlined.Download, contentDescription = null) },
+                    onClick = { selected = false; ImageActions.save(context, content.bytes) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Share…") },
+                    trailingIcon = { Icon(Icons.Outlined.IosShare, contentDescription = null) },
+                    onClick = { selected = false; ImageActions.share(context, content.bytes) },
+                )
+                if (onDelete != null) {
+                    DropdownMenuItem(
+                        text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                        trailingIcon = {
+                            Icon(Icons.Outlined.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                        },
+                        onClick = { selected = false; confirmDelete = true },
+                    )
+                }
+            }
+        }
+        if (confirmDelete && onDelete != null) {
+            AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text(if (content.isDrawing) "Delete drawing?" else "Delete image?") },
+                text = { Text("It will be removed from this note on all your devices.") },
+                confirmButton = {
+                    TextButton(onClick = { confirmDelete = false; onDelete() }) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+            )
+        }
     } else {
         AttachmentPlaceholder(NoteBodyEditor.AttrSpan(
             length = 1,
@@ -2490,3 +2570,19 @@ private fun decodeScaledBitmap(bytes: ByteArray, maxSide: Int): android.graphics
     val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
     android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
 }.getOrNull()
+
+/** Drop the character at [pos] from an AttrSpan list (removing emptied spans). */
+internal fun removeCharFromSpans(spans: List<NoteBodyEditor.AttrSpan>, pos: Int): List<NoteBodyEditor.AttrSpan> {
+    val out = ArrayList<NoteBodyEditor.AttrSpan>(spans.size)
+    var start = 0
+    for (sp in spans) {
+        val end = start + sp.length
+        if (pos in start until end) {
+            if (sp.length > 1) out += sp.copy(length = sp.length - 1)
+        } else {
+            out += sp
+        }
+        start = end
+    }
+    return out
+}
