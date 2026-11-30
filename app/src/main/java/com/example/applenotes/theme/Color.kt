@@ -2,17 +2,30 @@ package com.example.applenotes.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Apple Notes-inspired warm yellow accent palette + neutral surfaces.
-val NotesYellow = Color(0xFFE9B647)        // primary (notes-paper yellow)
-val NotesYellowDark = Color(0xFFB78A2E)
-val NotesYellowContainer = Color(0xFFFFE9A7)
+// iOS Notes palette. Values follow UIKit's semantic system colors so the app
+// reads like Apple Notes: grouped gray canvas, white inset cards, hairline
+// separators, and the Notes yellow tint on every interactive control.
 
-val NotesAmber = Color(0xFFCB8B05)         // secondary (deeper warm)
-val NotesAmberContainer = Color(0xFFFFE0A6)
+// Tint (Notes yellow). Light mode uses a slightly deeper yellow so it stays
+// legible as text on white; dark mode uses systemYellow.
+val NotesTintLight = Color(0xFFE0A400)
+val NotesTintDark = Color(0xFFFFD60A)
 
-val NotesNeutralLight = Color(0xFFFFF9E9)  // surface tint (warm cream)
-val NotesNeutralLight2 = Color(0xFFFFFBF0) // background
+// Light — systemGroupedBackground / secondarySystemGroupedBackground etc.
+val GroupedBackgroundLight = Color(0xFFF2F2F7)
+val CardLight = Color(0xFFFFFFFF)
+val FillLight = Color(0xFFE3E3E8)          // search field / tertiary fill
+val LabelLight = Color(0xFF000000)
+val SecondaryLabelLight = Color(0xFF8A8A8E)
+val SeparatorLight = Color(0xFFC6C6C8)
 
-val NotesInk = Color(0xFF1F1B11)
-val NotesInkSoft = Color(0xFF4F4632)
-val NotesPaperLine = Color(0xFFE4DCC4)
+// Dark
+val GroupedBackgroundDark = Color(0xFF000000)
+val CardDark = Color(0xFF1C1C1E)
+val FillDark = Color(0xFF1C1C1E)
+val ElevatedDark = Color(0xFF2C2C2E)
+val LabelDark = Color(0xFFFFFFFF)
+val SecondaryLabelDark = Color(0xFF8D8D93)
+val SeparatorDark = Color(0xFF38383A)
+
+val DestructiveRed = Color(0xFFFF3B30)

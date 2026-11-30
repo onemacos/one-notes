@@ -1,66 +1,96 @@
 package com.example.applenotes.theme
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 
-private val DarkColorScheme = darkColorScheme(
-    primary = NotesYellow,
-    onPrimary = NotesInk,
-    primaryContainer = NotesYellowDark,
-    onPrimaryContainer = Color.White,
-    secondary = NotesYellow,
-    onSecondary = NotesInk,
-    background = Color(0xFF14110A),
-    onBackground = Color(0xFFF5EAD0),
-    surface = Color(0xFF1B1709),
-    onSurface = Color(0xFFF5EAD0),
-    surfaceVariant = Color(0xFF2A2517),
-    onSurfaceVariant = Color(0xFFC9BD9C),
-)
+/*
+ * Mapping of iOS semantic colors onto Material slots (used consistently by
+ * the UI code):
+ *   background              → grouped canvas behind lists
+ *   surface                 → inset card / row background
+ *   surfaceContainerLowest  → note editor "paper" (white / black)
+ *   surfaceVariant          → search field + subtle fills
+ *   onSurfaceVariant        → secondary label (dates, snippets, counts)
+ *   outlineVariant          → hairline separators
+ *   primary                 → Notes yellow tint
+ */
 
 private val LightColorScheme = lightColorScheme(
-    primary = NotesYellow,
-    onPrimary = NotesInk,
-    primaryContainer = NotesYellowContainer,
-    onPrimaryContainer = NotesInk,
-    secondary = NotesAmber,
+    primary = NotesTintLight,
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFFFF1C2),
+    onPrimaryContainer = Color(0xFF3D2E00),
+    secondary = NotesTintLight,
     onSecondary = Color.White,
-    secondaryContainer = NotesAmberContainer,
-    onSecondaryContainer = NotesInk,
-    tertiary = NotesAmberContainer,
-    onTertiary = NotesInk,
-    background = NotesNeutralLight2,
-    onBackground = NotesInk,
-    surface = NotesNeutralLight,
-    onSurface = NotesInk,
-    surfaceVariant = Color(0xFFF3EBD3),
-    onSurfaceVariant = NotesInkSoft,
-    outline = NotesPaperLine,
-    outlineVariant = Color(0xFFEFE6CB),
+    secondaryContainer = Color(0xFFFFF1C2),
+    onSecondaryContainer = Color(0xFF3D2E00),
+    tertiary = NotesTintLight,
+    background = GroupedBackgroundLight,
+    onBackground = LabelLight,
+    surface = CardLight,
+    onSurface = LabelLight,
+    surfaceVariant = FillLight,
+    onSurfaceVariant = SecondaryLabelLight,
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = CardLight,
+    surfaceContainer = CardLight,
+    surfaceContainerHigh = FillLight,
+    surfaceContainerHighest = FillLight,
+    outline = SeparatorLight,
+    outlineVariant = SeparatorLight,
+    error = DestructiveRed,
+)
+
+private val DarkColorScheme = darkColorScheme(
+    primary = NotesTintDark,
+    onPrimary = Color.Black,
+    primaryContainer = Color(0xFF4A3B00),
+    onPrimaryContainer = Color(0xFFFFE58A),
+    secondary = NotesTintDark,
+    onSecondary = Color.Black,
+    secondaryContainer = Color(0xFF4A3B00),
+    onSecondaryContainer = Color(0xFFFFE58A),
+    tertiary = NotesTintDark,
+    background = GroupedBackgroundDark,
+    onBackground = LabelDark,
+    surface = CardDark,
+    onSurface = LabelDark,
+    surfaceVariant = FillDark,
+    onSurfaceVariant = SecondaryLabelDark,
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = CardDark,
+    surfaceContainer = CardDark,
+    surfaceContainerHigh = ElevatedDark,
+    surfaceContainerHighest = ElevatedDark,
+    outline = SeparatorDark,
+    outlineVariant = SeparatorDark,
+    error = Color(0xFFFF453A),
+)
+
+private val NotesShapes = Shapes(
+    extraSmall = RoundedCornerShape(6.dp),
+    small = RoundedCornerShape(8.dp),
+    medium = RoundedCornerShape(10.dp),
+    large = RoundedCornerShape(12.dp),
+    extraLarge = RoundedCornerShape(16.dp),
 )
 
 @Composable
 fun MyApplicationTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    // Dynamic color is OFF — we want our own warm Notes-y palette to dominate.
-    dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
-    }
-    MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
+    MaterialTheme(
+        colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
+        typography = Typography,
+        shapes = NotesShapes,
+        content = content,
+    )
 }

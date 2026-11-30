@@ -112,6 +112,9 @@ object NoteAppender {
     private const val FIELD_FONT_NAME = 1
     private const val FIELD_FONT_POINT_SIZE = 2
 
+    private const val LINE_SEPARATOR = '\u2028'
+    private const val PARAGRAPH_SEPARATOR = '\u2029'
+
     private const val SENTINEL_REPLICA_ID = 0L
     private const val SENTINEL_CLOCK = 0xFFFFFFFFL
 
@@ -748,7 +751,18 @@ object NoteAppender {
                 visibleToChain.add(Pair(ci, i))
             }
         }
+        // The UI reads notes through NoteBodyEditor.readVisibleText, which
+        // shows Apple's soft line breaks (U+2028 LINE SEPARATOR / U+2029
+        // PARAGRAPH SEPARATOR) as '\n'. Diff in that same normalized space
+        // so untouched soft breaks compare equal and stay in the kept
+        // substrings byte-for-byte. Diffing against the raw text instead made
+        // every edit tombstone the whole span between the first and last soft
+        // break and re-insert it with hard newlines — splitting list items on
+        // Mac. The mapping is 1 char → 1 char, so indices line up with
+        // [visibleToChain].
         val currentVisible = visibleSb.toString()
+            .replace(LINE_SEPARATOR, '\n')
+            .replace(PARAGRAPH_SEPARATOR, '\n')
         if (currentVisible == newFullBody && newSpans == null) {
             Log.i(TAG, "setBodySplice: no-op (current visible matches target)")
             return protoBytes

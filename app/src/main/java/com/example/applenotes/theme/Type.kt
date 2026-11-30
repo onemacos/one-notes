@@ -6,51 +6,70 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-// Apple Notes feel: serif for the body content (Charter / Georgia-like via system serif),
-// crisp sans-serif for everything else. Tighter letter-spacing on titles.
+// iOS Dynamic Type sizes (Large default), rendered with the system sans
+// (Roboto / Google Sans) as the closest stand-in for SF Pro.
+//   displayLarge   → Large Title 34
+//   headlineLarge  → Notes "Title" paragraph style 28
+//   headlineMedium → Title 2 / Notes "Heading" 22
+//   headlineSmall  → Title 3 20 (section headers)
+//   titleMedium    → Headline 17 semibold (row titles, Notes "Subheading")
+//   bodyLarge      → Body 17 (note text)
+//   bodyMedium     → Subheadline 15 (row snippets)
+//   bodySmall      → Footnote 13
+//   labelSmall     → Caption 12
+private val Sans = FontFamily.SansSerif
+
 val Typography = Typography(
     displayLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold,
-        fontSize = 34.sp, lineHeight = 40.sp, letterSpacing = (-0.5).sp,
+        fontFamily = Sans, fontWeight = FontWeight.Bold,
+        fontSize = 34.sp, lineHeight = 41.sp, letterSpacing = 0.2.sp,
     ),
-    headlineMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold,
+    headlineLarge = TextStyle(
+        fontFamily = Sans, fontWeight = FontWeight.Bold,
         fontSize = 28.sp, lineHeight = 34.sp, letterSpacing = 0.sp,
     ),
-    titleLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold,
+    headlineMedium = TextStyle(
+        fontFamily = Sans, fontWeight = FontWeight.Bold,
         fontSize = 22.sp, lineHeight = 28.sp, letterSpacing = 0.sp,
     ),
+    headlineSmall = TextStyle(
+        fontFamily = Sans, fontWeight = FontWeight.Bold,
+        fontSize = 20.sp, lineHeight = 25.sp, letterSpacing = 0.sp,
+    ),
+    titleLarge = TextStyle(
+        fontFamily = Sans, fontWeight = FontWeight.SemiBold,
+        fontSize = 17.sp, lineHeight = 22.sp, letterSpacing = 0.sp,
+    ),
     titleMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold,
-        fontSize = 17.sp, lineHeight = 24.sp, letterSpacing = 0.15.sp,
+        fontFamily = Sans, fontWeight = FontWeight.SemiBold,
+        fontSize = 17.sp, lineHeight = 22.sp, letterSpacing = 0.sp,
     ),
     titleSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium,
-        fontSize = 14.sp, lineHeight = 20.sp, letterSpacing = 0.1.sp,
+        fontFamily = Sans, fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp, lineHeight = 20.sp, letterSpacing = 0.sp,
     ),
     bodyLarge = TextStyle(
-        fontFamily = FontFamily.Serif, fontWeight = FontWeight.Normal,
-        fontSize = 18.sp, lineHeight = 26.sp, letterSpacing = 0.15.sp,
+        fontFamily = Sans, fontWeight = FontWeight.Normal,
+        fontSize = 17.sp, lineHeight = 24.sp, letterSpacing = 0.sp,
     ),
     bodyMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Normal,
-        fontSize = 15.sp, lineHeight = 22.sp, letterSpacing = 0.15.sp,
+        fontFamily = Sans, fontWeight = FontWeight.Normal,
+        fontSize = 15.sp, lineHeight = 20.sp, letterSpacing = 0.sp,
     ),
     bodySmall = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Normal,
-        fontSize = 13.sp, lineHeight = 18.sp, letterSpacing = 0.2.sp,
+        fontFamily = Sans, fontWeight = FontWeight.Normal,
+        fontSize = 13.sp, lineHeight = 18.sp, letterSpacing = 0.sp,
     ),
     labelLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium,
-        fontSize = 14.sp, lineHeight = 20.sp, letterSpacing = 0.1.sp,
+        fontFamily = Sans, fontWeight = FontWeight.Normal,
+        fontSize = 17.sp, lineHeight = 22.sp, letterSpacing = 0.sp,
     ),
     labelMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium,
-        fontSize = 12.sp, lineHeight = 16.sp, letterSpacing = 0.5.sp,
+        fontFamily = Sans, fontWeight = FontWeight.Normal,
+        fontSize = 13.sp, lineHeight = 18.sp, letterSpacing = 0.sp,
     ),
     labelSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium,
-        fontSize = 11.sp, lineHeight = 16.sp, letterSpacing = 0.5.sp,
+        fontFamily = Sans, fontWeight = FontWeight.Normal,
+        fontSize = 12.sp, lineHeight = 16.sp, letterSpacing = 0.sp,
     ),
 )

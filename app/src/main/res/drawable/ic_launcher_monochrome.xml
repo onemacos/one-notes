@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-color pineapple silhouette for Android 13+ themed icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#FF000000" android:pathData="M53,47 C46,42 40,36 36,29 C44,30 50,36 53,47 z" />
+    <path android:fillColor="#FF000000" android:pathData="M55,47 C62,42 68,36 72,29 C64,30 58,36 55,47 z" />
+    <path android:fillColor="#FF000000" android:pathData="M53,47 C47,39 44,32 44,24 C50,30 53,38 53,47 z" />
+    <path android:fillColor="#FF000000" android:pathData="M55,47 C61,39 64,32 64,24 C58,30 55,38 55,47 z" />
+    <path android:fillColor="#FF000000" android:pathData="M54,47 C50,39 51,29 54,20 C57,29 58,39 54,47 z" />
+    <path android:fillColor="#FF000000" android:pathData="M37,65 a17,21 0 1,0 34,0 a17,21 0 1,0 -34,0 z" />
+</vector>

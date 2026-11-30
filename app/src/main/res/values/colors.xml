@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Cream background that matches the launcher icon's notepad. -->
-    <color name="splash_background">#FFF8E5</color>
-    <!-- Activity window background — also used as the cold-start backdrop
-         before Compose paints. values-night overrides for dark mode. -->
-    <color name="window_background">#FFFBF0</color>
+    <!-- Matches the Compose light scheme's grouped background (iOS
+         systemGroupedBackground) so the splash → app handoff is seamless. -->
+    <color name="splash_background">#F2F2F7</color>
+    <color name="window_background">#F2F2F7</color>
 </resources>

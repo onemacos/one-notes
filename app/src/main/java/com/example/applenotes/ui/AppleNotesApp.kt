@@ -125,19 +125,37 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.outlined.Circle
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.IosShare
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.style.TextAlign
 import com.example.applenotes.auth.AppleNotesSession
+import com.example.applenotes.auth.SessionExpiredException
 import com.example.applenotes.auth.CookieReader
 import com.example.applenotes.auth.DeviceIdentity
 import com.example.applenotes.auth.ICloudSession
 import com.example.applenotes.auth.USER_AGENT
 import com.example.applenotes.client.AppleNotesClient
+import com.example.applenotes.client.AttachmentAssets
 import com.example.applenotes.client.FolderSummary
 import com.example.applenotes.client.NoteRecord
 import com.example.applenotes.client.NoteSummary
 import com.example.applenotes.proto.NoteAppender
 import com.example.applenotes.proto.NoteBodyEditor
+import com.example.applenotes.proto.NoteConflictException
+import com.example.applenotes.proto.TextMerge
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val TAG = "AppleNotesUi"
@@ -158,6 +176,8 @@ private sealed interface ScreenState {
          * show Recently Deleted explicitly.
          */
         val selectedFolder: String? = "DefaultFolder-CloudKit",
+        /** True while the iOS-style Folders screen is shown instead of the list. */
+        val showingFolders: Boolean = false,
     ) : ScreenState
     /**
      * Detail keeps the cached [notesCache] from the list view so back-nav
@@ -187,8 +207,6 @@ private sealed interface ScreenState {
     ) : ScreenState
 }
 
-private const val TRASH_RECORD_NAME = "TrashFolder-CloudKit"
-private const val DEFAULT_FOLDER_RECORD_NAME = "DefaultFolder-CloudKit"
 
 @Composable
 fun AppleNotesApp() {
@@ -202,9 +220,13 @@ fun AppleNotesApp() {
 
     var state by remember { mutableStateOf<ScreenState>(ScreenState.Splash) }
     var saving by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     var ourReplicaUuid by remember { mutableStateOf<ByteArray?>(null) }
     var lastSavedHint by remember { mutableStateOf<String?>(null) }
     var lastSavedAtMs by remember { mutableStateOf<Long?>(null) }
+    // Attachment records to delete from iCloud once the note text without
+    // their anchors has saved successfully.
+    val pendingAttachmentDeletes = remember { mutableListOf<String>() }
     val scope = rememberCoroutineScope()
 
     // First-launch alpha disclaimer. Block all app behaviour behind this — we
@@ -237,8 +259,23 @@ fun AppleNotesApp() {
         Log.i(TAG, "device replica uuid=${DeviceIdentity.hexEncode(uuid)}")
     }
 
-    suspend fun bootstrap(): ScreenState = try {
-        val session = AppleNotesSession(httpClient, cookieReader).bootstrap().getOrThrow()
+    // Run /validate, retrying briefly: right after sign-in iCloud can still be
+    // finishing its cookie handshake, and a single early failure used to
+    // dump the user on an error screen ("kicked out after login").
+    suspend fun validateWithRetry(attempts: Int): ICloudSession {
+        var last: Throwable? = null
+        repeat(attempts) { i ->
+            val r = AppleNotesSession(httpClient, cookieReader).bootstrap()
+            r.onSuccess { return it }
+            last = r.exceptionOrNull()
+            Log.w(TAG, "validate attempt ${i + 1}/$attempts failed: ${last?.message}")
+            if (i < attempts - 1) delay(1500L * (i + 1))
+        }
+        throw last ?: IllegalStateException("validate failed")
+    }
+
+    suspend fun bootstrap(attempts: Int = 2): ScreenState = try {
+        val session = validateWithRetry(attempts)
         val client = AppleNotesClient(httpClient, session)
         val notes = client.fetchRecents(limit = 1000)
             .filter { !it.deleted }
@@ -256,6 +293,12 @@ fun AppleNotesApp() {
             }
         }
         ScreenState.NotesList(session, notes, folders)
+    } catch (e: SessionExpiredException) {
+        Log.w(TAG, "session expired at bootstrap — back to sign-in", e)
+        // Drop the dead cookies, or the login WebView would instantly
+        // "detect" the stale token and loop.
+        cookieReader.clearAuthCookies()
+        ScreenState.Login
     } catch (e: Throwable) {
         Log.e(TAG, "bootstrap failed", e)
         ScreenState.Error(e.message ?: e.toString())
@@ -268,8 +311,7 @@ fun AppleNotesApp() {
 
     LaunchedEffect(Unit) {
         // On launch, check for existing session cookies and try to restore.
-        val cookies = cookieReader.cookieMap()
-        state = if ("X-APPLE-WEBAUTH-TOKEN" in cookies) {
+        state = if (cookieReader.hasAuthToken()) {
             ScreenState.Loading("Restoring session…").also {
                 scope.launch { state = bootstrap() }
             }
@@ -284,7 +326,11 @@ fun AppleNotesApp() {
             onCookiesArrived = {
                 scope.launch {
                     state = ScreenState.Loading("Signing in…")
-                    state = bootstrap()
+                    // Let icloud.com finish setting the rest of its session
+                    // cookies before we leave the WebView.
+                    delay(1200)
+                    cookieReader.flush()
+                    state = bootstrap(attempts = 4)
                 }
             },
         )
@@ -302,41 +348,8 @@ fun AppleNotesApp() {
                 state = ScreenState.Login
             },
         )
-        is ScreenState.NotesList -> NotesListScreen(
-            allNotes = s.notes,
-            folders = s.folders,
-            selectedFolder = s.selectedFolder,
-            onSelectFolder = { folderRn ->
-                state = s.copy(selectedFolder = folderRn)
-            },
-            onSelect = { note ->
-                scope.launch {
-                    state = ScreenState.Loading("Loading note…")
-                    state = try {
-                        val rec = AppleNotesClient(httpClient, s.session).lookupNote(note.recordName)
-                        ScreenState.Detail(s.session, rec, s.notes, s.folders, s.selectedFolder)
-                    } catch (e: Throwable) {
-                        ScreenState.Error(e.message ?: e.toString())
-                    }
-                }
-            },
-            onRefresh = {
-                scope.launch {
-                    state = ScreenState.Loading("Refreshing…")
-                    state = try {
-                        val client = AppleNotesClient(httpClient, s.session)
-                        val notes = client.fetchRecents(limit = 1000)
-                            .filter { !it.deleted }
-                            .sortedByDescending { it.modificationTimestampMs ?: 0L }
-                        val folderIds = notes.mapNotNull { it.folderRecordName }.toSet()
-                        val folders = runCatching { client.lookupFolders(folderIds) }.getOrElse { s.folders }
-                        ScreenState.NotesList(s.session, notes, folders, s.selectedFolder)
-                    } catch (e: Throwable) {
-                        ScreenState.Error(e.message ?: e.toString())
-                    }
-                }
-            },
-            onCreateNote = {
+        is ScreenState.NotesList -> {
+        val createNote: () -> Unit = {
                 scope.launch {
                     val uuid = ourReplicaUuid
                     if (uuid == null) {
@@ -352,7 +365,7 @@ fun AppleNotesApp() {
                         // ref. Prefer the currently-selected folder so the
                         // new note lands where the user is browsing.
                         val sample = s.notes
-                            .firstOrNull { it.folderRecordName == s.selectedFolder }
+                            .firstOrNull { it.folderRecordName == s.selectedFolder && s.selectedFolder != TRASH_RECORD_NAME }
                             ?: s.notes.firstOrNull { it.folderRecordName != TRASH_RECORD_NAME }
                             ?: error("No existing note to copy folder reference from")
                         val sampleRecord = client.lookupNote(sample.recordName)
@@ -391,14 +404,78 @@ fun AppleNotesApp() {
                         ScreenState.Error(e.message ?: e.toString())
                     }
                 }
-            },
-            onSignOut = {
-                cookieReader.clearAuthCookies()
-                state = ScreenState.Login
-            },
-        )
+        }
+        // Pull-to-refresh / menu refresh: reload in place (no full-screen
+        // spinner), then patch whichever list state is current when it lands.
+        val refresh: () -> Unit = {
+            if (!refreshing) scope.launch {
+                refreshing = true
+                try {
+                    val client = AppleNotesClient(httpClient, s.session)
+                    val notes = client.fetchRecents(limit = 1000)
+                        .filter { !it.deleted }
+                        .sortedByDescending { it.modificationTimestampMs ?: 0L }
+                    val folderIds = notes.mapNotNull { it.folderRecordName }.toSet()
+                    val folders = runCatching { client.lookupFolders(folderIds) }.getOrElse { s.folders }
+                    val current = state
+                    if (current is ScreenState.NotesList) {
+                        state = current.copy(notes = notes, folders = folders)
+                    }
+                } catch (e: SessionExpiredException) {
+                    cookieReader.clearAuthCookies()
+                    state = ScreenState.Login
+                } catch (e: Throwable) {
+                    Log.e(TAG, "refresh failed", e)
+                    state = ScreenState.Error(e.message ?: e.toString())
+                } finally {
+                    refreshing = false
+                }
+            }
+        }
+        val signOut: () -> Unit = {
+            cookieReader.clearAuthCookies()
+            state = ScreenState.Login
+        }
+        if (s.showingFolders) {
+            FoldersScreen(
+                folders = s.folders,
+                allNotes = s.notes,
+                refreshing = refreshing,
+                onSelectFolder = { rn -> state = s.copy(selectedFolder = rn, showingFolders = false) },
+                onCreateNote = createNote,
+                onRefresh = refresh,
+                onSignOut = signOut,
+            )
+        } else {
+            NotesListScreen(
+                allNotes = s.notes,
+                folders = s.folders,
+                selectedFolder = s.selectedFolder,
+                refreshing = refreshing,
+                onShowFolders = { state = s.copy(showingFolders = true) },
+                onSelect = { note ->
+                    scope.launch {
+                        state = ScreenState.Loading("Loading note…")
+                        state = try {
+                            val rec = AppleNotesClient(httpClient, s.session).lookupNote(note.recordName)
+                            ScreenState.Detail(s.session, rec, s.notes, s.folders, s.selectedFolder)
+                        } catch (e: SessionExpiredException) {
+                            cookieReader.clearAuthCookies()
+                            ScreenState.Login
+                        } catch (e: Throwable) {
+                            ScreenState.Error(e.message ?: e.toString())
+                        }
+                    }
+                },
+                onRefresh = refresh,
+                onCreateNote = createNote,
+                onSignOut = signOut,
+            )
+        }
+        }
         is ScreenState.Detail -> NoteDetailScreen(
             record = s.record,
+            backLabel = folderDisplayName(s.selectedFolder, s.folders),
             saving = saving,
             savedHint = lastSavedHint,
             lastSavedAtMs = lastSavedAtMs,
@@ -411,7 +488,11 @@ fun AppleNotesApp() {
             onFetchAsset = { url ->
                 AppleNotesClient(httpClient, s.session).fetchAssetBytes(url)
             },
+            onQueueAttachmentDelete = { rn -> pendingAttachmentDeletes += rn },
             onBack = {
+                // A deletion whose note save never landed must not remove the
+                // attachment from iCloud.
+                pendingAttachmentDeletes.clear()
                 // Restore the cached list instantly. No network round trip —
                 // `notesCache` was patched in place when we saved, so the snippet
                 // for the just-edited note already reflects our changes.
@@ -507,6 +588,25 @@ fun AppleNotesApp() {
                                 newTitle = newTitle.takeIf { it != oldTitle },
                                 newSnippet = newSnippet.takeIf { it != oldSnippet },
                                 replicaVersionPassThroughB64 = s.record.stringField("ReplicaIDToNotesVersionDataEncrypted"),
+                                rebase = { fresh ->
+                                    // CONFLICT: the note changed elsewhere since we
+                                    // loaded it. Three-way merge our edit onto the
+                                    // fresh text instead of overwriting it.
+                                    val freshB64 = fresh.stringField("TextDataEncrypted")
+                                        ?: throw NoteConflictException("Note has no body on iCloud.")
+                                    val freshBody = NoteBodyEditor.readVisibleTextFromBase64(freshB64)
+                                        ?: throw NoteConflictException("Couldn't read the newer version from iCloud.")
+                                    val merged = TextMerge.merge3(originalBody, newBody, freshBody)
+                                        ?: throw NoteConflictException(
+                                            "This note was edited on another device at the same spot. " +
+                                                "Your text is still here — copy it, go back, and reopen the note.",
+                                        )
+                                    Log.i(TAG, "save conflict: merged (base=${originalBody.length} mine=${newBody.length} theirs=${freshBody.length} -> ${merged.length})")
+                                    // Spans were computed against the old base; only
+                                    // keep them when the text is exactly ours.
+                                    val spans = if (merged == newBody && freshBody == originalBody) newSpans else null
+                                    NoteAppender.setBodyBase64(freshB64, uuid, merged, now, spans)
+                                },
                             )
                             // Patch the cached list summary for this note so when
                             // the user navigates back they see the updated
@@ -548,9 +648,33 @@ fun AppleNotesApp() {
                             else -> current
                         }
                         lastSavedAtMs = System.currentTimeMillis()
+                        // The note no longer references these attachments —
+                        // remove their files from iCloud too (best effort).
+                        val toDelete = pendingAttachmentDeletes.toList()
+                        pendingAttachmentDeletes.clear()
+                        for (rn in toDelete) {
+                            runCatching { client.deleteAttachment(rn) }
+                                .onSuccess { Log.i(TAG, "deleted attachment $rn ($it records)") }
+                                .onFailure { Log.w(TAG, "attachment $rn: iCloud cleanup failed", it) }
+                        }
                     } catch (e: Throwable) {
                         Log.e(TAG, "save failed", e)
-                        state = ScreenState.Error(e.message ?: e.toString())
+                        // Never throw away what the user typed: stay in (or
+                        // return to) the editor with the draft intact and say
+                        // why. Done / back retries the save.
+                        val msg = when (e) {
+                            is NoteConflictException -> e.message ?: "Edited on another device."
+                            is SessionExpiredException ->
+                                "Your iCloud sign-in expired, so this wasn't saved. Copy your text, then sign out and back in."
+                            is java.io.IOException -> "No connection — not saved yet. Tap Done to try again."
+                            else -> "Couldn't save: ${e.message ?: e.toString()}".take(200)
+                        }
+                        lastSavedHint = msg
+                        val current = state
+                        if (current is ScreenState.NotesList && alsoExit) {
+                            // Exit raced ahead of the failure — reopen the note.
+                            state = s
+                        }
                     } finally {
                         saving = false
                     }
@@ -585,23 +709,10 @@ fun AppleNotesApp() {
     }
 }
 
-@Composable
-private fun CenteredSpinner(msg: String) {
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        CircularProgressIndicator()
-        Spacer(Modifier.height(12.dp))
-        Text(msg, style = MaterialTheme.typography.bodyMedium)
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> Unit) {
-    Scaffold(topBar = { TopAppBar(title = { Text("Notes of Fruit") }) }) { padding ->
+    Scaffold(topBar = { TopAppBar(title = { Text("Notes One") }) }) { padding ->
         Column(
             modifier = Modifier.fillMaxSize().padding(padding).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -621,7 +732,7 @@ private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> U
 private fun LoginScreen(onCookiesArrived: () -> Unit) {
     var detected by remember { mutableStateOf(false) }
     AndroidView(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().systemBarsPadding(),
         factory = { ctx ->
             // Configure cookies for the embedded idmsa.apple.com auth iframe.
             CookieManager.getInstance().setAcceptCookie(true)
@@ -652,369 +763,6 @@ private fun LoginScreen(onCookiesArrived: () -> Unit) {
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun NotesListScreen(
-    allNotes: List<NoteSummary>,
-    folders: List<FolderSummary>,
-    selectedFolder: String?,
-    onSelectFolder: (String?) -> Unit,
-    onSelect: (NoteSummary) -> Unit,
-    onRefresh: () -> Unit,
-    onCreateNote: () -> Unit,
-    onSignOut: () -> Unit,
-) {
-    var query by remember { mutableStateOf("") }
-    // Notes filtered to the currently-selected folder. null = "All notes"
-    // (every folder except trash). TRASH_RECORD_NAME = trash only.
-    val notesInFolder = remember(allNotes, selectedFolder) {
-        when (selectedFolder) {
-            null -> allNotes.filter { it.folderRecordName != TRASH_RECORD_NAME }
-            else -> allNotes.filter { it.folderRecordName == selectedFolder }
-        }
-    }
-    val filtered = remember(notesInFolder, query) {
-        if (query.isBlank()) notesInFolder
-        else notesInFolder.filter {
-            (it.title?.contains(query, ignoreCase = true) == true) ||
-                (it.snippet?.contains(query, ignoreCase = true) == true)
-        }
-    }
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-    val drawerScope = rememberCoroutineScope()
-    // System back closes the drawer if it's open; otherwise let it fall
-    // through (the activity-default behaviour exits the app from the list).
-    androidx.activity.compose.BackHandler(enabled = drawerState.isOpen) {
-        drawerScope.launch { drawerState.close() }
-    }
-    val selectedFolderName = remember(selectedFolder, folders) {
-        when (selectedFolder) {
-            null -> "All notes"
-            TRASH_RECORD_NAME -> "Recently Deleted"
-            DEFAULT_FOLDER_RECORD_NAME -> folders.firstOrNull { it.recordName == DEFAULT_FOLDER_RECORD_NAME }
-                ?.displayName ?: "Notes"
-            else -> folders.firstOrNull { it.recordName == selectedFolder }?.displayName ?: "Folder"
-        }
-    }
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        drawerContent = {
-            FoldersDrawer(
-                folders = folders,
-                allNotes = allNotes,
-                selectedFolder = selectedFolder,
-                onSelect = { rn ->
-                    onSelectFolder(rn)
-                    drawerScope.launch { drawerState.close() }
-                },
-                onSignOut = {
-                    drawerScope.launch { drawerState.close() }
-                    onSignOut()
-                },
-            )
-        },
-    ) {
-    Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        topBar = {
-            LargeTopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = {
-                        drawerScope.launch { drawerState.open() }
-                    }) {
-                        Icon(Icons.Default.Menu, contentDescription = "Folders")
-                    }
-                },
-                title = {
-                    Column {
-                        Text(selectedFolderName, style = MaterialTheme.typography.displayLarge)
-                        Text(
-                            "${notesInFolder.size} note${if (notesInFolder.size == 1) "" else "s"}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onRefresh) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh")
-                    }
-                },
-                scrollBehavior = scrollBehavior,
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = onCreateNote,
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "New note")
-            }
-        },
-    ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            // Search bar
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                placeholder = { Text("Search notes") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Default.Close, contentDescription = "Clear")
-                        }
-                    }
-                },
-                singleLine = true,
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                ),
-                shape = MaterialTheme.shapes.large,
-            )
-            if (filtered.isEmpty()) {
-                EmptyNotesState(query.isNotBlank())
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(filtered, key = { it.recordName }) { note ->
-                        NoteCard(note, onClick = { onSelect(note) })
-                    }
-                    item { Spacer(Modifier.height(80.dp)) } // FAB clearance
-                }
-            }
-        }
-    }
-    }  // ModalNavigationDrawer
-}
-
-@Composable
-private fun FoldersDrawer(
-    folders: List<FolderSummary>,
-    allNotes: List<NoteSummary>,
-    selectedFolder: String?,
-    onSelect: (String?) -> Unit,
-    onSignOut: () -> Unit,
-) {
-    // Per-folder note counts (excluding deleted=true outliers, which we
-    // already filter at fetch time).
-    val countByFolder = remember(allNotes) {
-        allNotes.groupingBy { it.folderRecordName }.eachCount()
-    }
-    val nonTrashCount = remember(allNotes) {
-        allNotes.count { it.folderRecordName != TRASH_RECORD_NAME }
-    }
-    ModalDrawerSheet {
-        Column(
-            modifier = Modifier
-                .fillMaxHeight()
-                .verticalScroll(rememberScrollState()),
-        ) {
-            Text(
-                "Notes of Fruit",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 24.dp, top = 24.dp, bottom = 8.dp),
-            )
-            // "All notes" pseudo-folder
-            DrawerFolderRow(
-                label = "All notes",
-                count = nonTrashCount,
-                selected = selectedFolder == null,
-                onClick = { onSelect(null) },
-            )
-            // User-visible folders (not trash)
-            for (folder in folders.filter { !it.isTrash }) {
-                val display = folder.displayName ?: when {
-                    folder.isDefault -> "Notes"
-                    else -> folder.recordName.take(8)
-                }
-                DrawerFolderRow(
-                    label = display,
-                    count = countByFolder[folder.recordName] ?: 0,
-                    selected = selectedFolder == folder.recordName,
-                    onClick = { onSelect(folder.recordName) },
-                )
-            }
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            DrawerFolderRow(
-                label = "Recently Deleted",
-                count = countByFolder[TRASH_RECORD_NAME] ?: 0,
-                selected = selectedFolder == TRASH_RECORD_NAME,
-                onClick = { onSelect(TRASH_RECORD_NAME) },
-                icon = Icons.Default.Delete,
-            )
-            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(onClick = onSignOut)
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    Icons.AutoMirrored.Filled.Logout,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.width(16.dp))
-                Text(
-                    "Sign out",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DrawerFolderRow(
-    label: String,
-    count: Int,
-    selected: Boolean,
-    onClick: () -> Unit,
-    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
-) {
-    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent
-    val fg = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 2.dp)
-            .background(bg, MaterialTheme.shapes.medium)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (icon != null) {
-            Icon(icon, contentDescription = null, tint = fg)
-            Spacer(Modifier.width(12.dp))
-        }
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = fg,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            modifier = Modifier.weight(1f),
-        )
-        if (count > 0) {
-            Text(
-                count.toString(),
-                style = MaterialTheme.typography.labelLarge,
-                color = if (selected) fg else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun EmptyNotesState(filtering: Boolean) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(32.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Icon(
-            Icons.AutoMirrored.Filled.Note,
-            contentDescription = null,
-            modifier = Modifier.size(64.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(12.dp))
-        Text(
-            if (filtering) "No notes match your search." else "No notes yet.",
-            style = MaterialTheme.typography.titleMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (!filtering) {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Tap + to create a note, or sync one from Mac or iCloud.com.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun NoteCard(note: NoteSummary, onClick: () -> Unit) {
-    Card(
-        onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface,
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-        shape = MaterialTheme.shapes.large,
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = note.title?.takeIf { it.isNotBlank() } ?: "Untitled",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                note.modificationTimestampMs?.let { ts ->
-                    Text(
-                        text = humanRelative(ts),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.secondary,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-                if (!note.snippet.isNullOrBlank()) {
-                    Text(
-                        text = note.snippet,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-    }
-}
-
-private fun humanRelative(epochMs: Long): String {
-    val now = System.currentTimeMillis()
-    val diff = now - epochMs
-    val s = diff / 1000
-    return when {
-        s < 60 -> "just now"
-        s < 3600 -> "${s / 60}m"
-        s < 86_400 -> "${s / 3600}h"
-        s < 604_800 -> "${s / 86_400}d"
-        else -> {
-            val cal = java.util.Calendar.getInstance().apply { timeInMillis = epochMs }
-            val month = cal.getDisplayName(java.util.Calendar.MONTH, java.util.Calendar.SHORT, java.util.Locale.getDefault()) ?: "?"
-            val day = cal.get(java.util.Calendar.DAY_OF_MONTH)
-            "$month $day"
-        }
-    }
-}
-
 private fun Modifier.clickableRow(onClick: () -> Unit): Modifier = clickable(onClick = onClick)
 
 /**
@@ -1026,7 +774,9 @@ private fun Modifier.clickableRow(onClick: () -> Unit): Modifier = clickable(onC
  * lists fresh and gives Mac a clean signal that the note actually changed.
  */
 internal fun computeTitleAndSnippet(body: String): Pair<String, String> {
-    val lines = body.split("\n")
+    // Attachment markers (U+FFFC) aren't text — a drawing-only line mustn't
+    // become an "OBJ" title.
+    val lines = body.split("\n").map { it.replace("\uFFFC", "") }
     val title = lines.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
     val titleIdx = lines.indexOfFirst { it.isNotBlank() }
     val rest = if (titleIdx >= 0) lines.drop(titleIdx + 1) else emptyList()
@@ -1038,6 +788,7 @@ internal fun computeTitleAndSnippet(body: String): Pair<String, String> {
 @Composable
 private fun NoteDetailScreen(
     record: NoteRecord,
+    backLabel: String,
     onBack: () -> Unit,
     onSave: (newBody: String, isPureAppend: Boolean, alsoExit: Boolean, newSpans: List<NoteBodyEditor.AttrSpan>?) -> Unit,
     onDelete: () -> Unit,
@@ -1046,13 +797,19 @@ private fun NoteDetailScreen(
     lastSavedAtMs: Long? = null,
     onHintShown: () -> Unit = {},
     onFetchAttachment: (suspend (String) -> NoteRecord?)? = null,
+    onQueueAttachmentDelete: (String) -> Unit = {},
     onFetchAsset: (suspend (String) -> ByteArray?)? = null,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val shareContext = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    // Set when the last save attempt failed; cleared by a successful save.
+    var saveFailed by remember(record.recordName) { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(lastSavedAtMs) { saveFailed = false }
     LaunchedEffect(savedHint) {
         if (savedHint != null) {
+            saveFailed = true
             snackbarHostState.showSnackbar(savedHint)
             onHintShown()
         }
@@ -1070,13 +827,28 @@ private fun NoteDetailScreen(
     // On save we re-assemble `titleDraft + "\n" + bodyDraft` (omitting the
     // separator if either piece is empty) so the underlying CloudKit body
     // shape stays identical to what Mac expects (first line == title).
+    // When the first line is (or contains) an attachment — e.g. a note that
+    // is just an Apple Pencil drawing — there is no text title. Show the
+    // whole note as content so the drawing renders, and keep the bytes we
+    // save identical (title "" + body == originalBody).
+    val titleIsAttachment = remember(originalBody) {
+        originalBody.substringBefore('\n').contains('\uFFFC')
+    }
     val initialTitle = remember(originalBody) {
         val firstNl = originalBody.indexOf('\n')
-        if (firstNl < 0) originalBody else originalBody.substring(0, firstNl)
+        when {
+            titleIsAttachment -> ""
+            firstNl < 0 -> originalBody
+            else -> originalBody.substring(0, firstNl)
+        }
     }
     val initialBody = remember(originalBody) {
         val firstNl = originalBody.indexOf('\n')
-        if (firstNl < 0) "" else originalBody.substring(firstNl + 1)
+        when {
+            titleIsAttachment -> originalBody
+            firstNl < 0 -> ""
+            else -> originalBody.substring(firstNl + 1)
+        }
     }
     var titleDraft by remember(record.recordName, record.recordChangeTag) {
         mutableStateOf(initialTitle)
@@ -1115,15 +887,19 @@ private fun NoteDetailScreen(
     // the editor — no extra tap needed. Tapping the formatted view drops
     // into the editor; we don't auto-toggle back, to avoid losing edits.
     val bodyAttrSpansInit = remember(originalBody, attrSpans) {
-        val skip = if (originalBody.contains('\n')) initialTitle.length + 1
+        val skip = if (titleIsAttachment) 0
+                   else if (originalBody.contains('\n')) initialTitle.length + 1
                    else initialTitle.length
         attrSpansAfter(attrSpans, skip)
     }
     val hasRichFormatting = remember(bodyAttrSpansInit) {
         bodyAttrSpansInit.any {
-            it.style != NoteBodyEditor.ParagraphStyle.BODY &&
-                it.style != NoteBodyEditor.ParagraphStyle.TITLE
-        }
+            // Attachments (photos, drawings, tables…) only render in the
+            // formatted view, so notes containing them must open there.
+            it.isAttachment ||
+                (it.style != NoteBodyEditor.ParagraphStyle.BODY &&
+                    it.style != NoteBodyEditor.ParagraphStyle.TITLE)
+        } || originalBody.contains('\uFFFC')
     }
     var viewMode by remember(record.recordName, record.recordChangeTag) {
         mutableStateOf(hasRichFormatting && initialBody.isNotEmpty())
@@ -1151,9 +927,20 @@ private fun NoteDetailScreen(
 
     // Live body-only spans for formatted view (mirrors any draft mutation).
     val bodyAttrSpans = remember(titleDraft, fullBodyForSave, spansDraft) {
-        val skip = if (fullBodyForSave.contains('\n')) titleDraft.length + 1
+        val skip = if (titleIsAttachment) 0
+                   else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
                    else titleDraft.length
         attrSpansAfter(spansDraft, skip)
+    }
+
+    // The Note record also lists its attachments in order. Used when a U+FFFC
+    // in the text has no attachment id in its attribute run (otherwise the
+    // reader showed a bare "OBJ" box and never loaded the drawing).
+    val noteAttachmentNames = remember(record.recordName, record.recordChangeTag) {
+        AttachmentAssets.references(record.rawFields)
+            .filter { it.field.contains("attachment", ignoreCase = true) }
+            .map { it.recordName }
+            .distinct()
     }
 
     // Resolve attachment cards. For each AttrSpan with isAttachment + recordName
@@ -1166,10 +953,15 @@ private fun NoteDetailScreen(
     LaunchedEffect(record.recordName, record.recordChangeTag, onFetchAttachment) {
         val fetcher = onFetchAttachment ?: return@LaunchedEffect
         val assetFetcher = onFetchAsset ?: { _ -> null }
-        val recordNames = bodyAttrSpans.mapNotNull { it.attachmentRecordName }.toSet()
+        val recordNames = (bodyAttrSpans.mapNotNull { it.attachmentRecordName } + noteAttachmentNames).toSet()
         for (rn in recordNames) {
             if (attachmentCache.value.containsKey(rn)) continue
-            val rec = runCatching { fetcher(rn) }.getOrNull() ?: continue
+            val rec = runCatching { fetcher(rn) }.getOrNull()
+            if (rec == null) {
+                attachmentCache.value = attachmentCache.value +
+                    (rn to AttachmentContent.Generic(null, null, "lookup failed for attachment record"))
+                continue
+            }
             val content = decodeAttachment(rec, assetFetcher, fetcher)
             if (content != null) {
                 attachmentCache.value = attachmentCache.value + (rn to content)
@@ -1196,26 +988,12 @@ private fun NoteDetailScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // "Saved Xs ago" pill — recompute every 10s.
-    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(lastSavedAtMs) {
-        while (lastSavedAtMs != null) {
-            nowMs = System.currentTimeMillis()
-            kotlinx.coroutines.delay(10_000)
-        }
-    }
-    val savedAgoText: String? = lastSavedAtMs?.let { savedAt ->
-        val deltaSec = (nowMs - savedAt) / 1000
-        when {
-            deltaSec < 5 -> "Saved"
-            deltaSec < 60 -> "Saved ${deltaSec}s ago"
-            deltaSec < 3600 -> "Saved ${deltaSec / 60}m ago"
-            else -> "Saved ${deltaSec / 3600}h ago"
-        }
-    }
-
     val onBackOrSave: () -> Unit = {
-        if (isModified && !saving) {
+        if (isModified && saveFailed && !saving) {
+            // Saving already failed (offline / conflict). Don't trap the user
+            // in a retry loop — ask before leaving.
+            showDiscardDialog = true
+        } else if (isModified && !saving) {
             // Save and navigate atomically. Parent handles the navigation in
             // the save's success callback (sees alsoExit=true).
             onSave(fullBodyForSave, isPureAppend, true, spansDraft)
@@ -1232,162 +1010,271 @@ private fun NoteDetailScreen(
         onBackOrSave()
     }
 
+    val focusManager = LocalFocusManager.current
+    val bodyFocus = remember { FocusRequester() }
+    var titleFocused by remember { mutableStateOf(false) }
+    var bodyFocused by remember { mutableStateOf(false) }
+    var focusBodyWhenReady by remember { mutableStateOf(false) }
+    // Sticky "editing" flag: stays on while menus/dialogs from the format
+    // toolbar briefly take focus, and is cleared by Done.
+    var editSession by remember(record.recordName) { mutableStateOf(false) }
+    val titleFocus = remember { FocusRequester() }
+    // Draft notes open straight into the keyboard on the title line, like
+    // tapping compose on iOS.
+    LaunchedEffect(record.recordName) {
+        if (record.recordChangeTag == null) {
+            runCatching { titleFocus.requestFocus() }
+        }
+    }
+    LaunchedEffect(viewMode, focusBodyWhenReady) {
+        if (!viewMode && focusBodyWhenReady) {
+            runCatching { bodyFocus.requestFocus() }
+            focusBodyWhenReady = false
+        }
+    }
+    val editing = titleFocused || bodyFocused || editSession
+    val paper = MaterialTheme.colorScheme.surfaceContainerLowest
+    val headerDate = record.stringField("ModificationDate")?.toLongOrNull()
+        ?: lastSavedAtMs.takeIf { record.recordChangeTag != null }
+    val statusText = when {
+        saving -> "Saving…"
+        isModified && !editing -> "Not saved yet"
+        else -> null
+    }
+
+    // Remove the U+FFFC that anchors an attachment and save — the same text
+    // edit iCloud.com makes; the attachment's iCloud records are deleted once
+    // that save lands. Used from both the reader and the editor.
+    val deleteAttachmentAt: (Int, String?) -> Unit = { bodyIdx, attName ->
+        val skip = if (titleIsAttachment) 0
+            else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
+            else titleDraft.length
+        val fullPos = bodyIdx + skip
+        if (fullPos in fullBodyForSave.indices && fullBodyForSave[fullPos] == '\uFFFC') {
+            val newFull = fullBodyForSave.removeRange(fullPos, fullPos + 1)
+            val newSpans = removeCharFromSpans(spansDraft, fullPos)
+            attName?.let(onQueueAttachmentDelete)
+            onSave(newFull, false, false, newSpans)
+        }
+    }
+
     Scaffold(
         modifier = Modifier.imePadding(),
+        containerColor = paper,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            Column {
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = onBackOrSave) {
-                            Icon(Icons.AutoMirrored.Default.ArrowBack, contentDescription = "Back")
-                        }
-                    },
-                    title = {
-                        Column {
-                            // Editable title in the app bar — tap to type.
-                            BasicTextField(
-                                value = titleDraft,
-                                onValueChange = { titleDraft = it.replace("\n", "") },
-                                singleLine = true,
-                                textStyle = MaterialTheme.typography.titleLarge.copy(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
-                                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                                decorationBox = { inner ->
-                                    if (titleDraft.isEmpty()) {
-                                        Text(
-                                            "Untitled",
-                                            style = MaterialTheme.typography.titleLarge.copy(
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                fontWeight = FontWeight.Bold,
-                                            ),
-                                        )
-                                    }
-                                    inner()
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            val pill = when {
-                                saving -> "Saving…"
-                                isModified -> "Unsaved"
-                                savedAgoText != null -> savedAgoText
-                                else -> null
-                            }
-                            if (pill != null) {
-                                Text(
-                                    pill,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    },
-                    actions = {
-                        if (isModified) {
-                            IconButton(
-                                enabled = !saving,
-                                onClick = { onSave(fullBodyForSave, isPureAppend, false, spansDraft) },
-                            ) {
-                                Icon(Icons.Default.Check, contentDescription = "Save")
-                            }
-                        }
-                        IconButton(
-                            onClick = {
-                                // Share the visible body (title + content) as
-                                // plaintext via Android's standard chooser.
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, fullBodyForSave)
-                                    titleDraft.takeIf { it.isNotBlank() }?.let {
-                                        putExtra(Intent.EXTRA_SUBJECT, it)
-                                    }
+            AppleNavBar(
+                backLabel = backLabel,
+                onBack = onBackOrSave,
+                background = paper,
+                actions = {
+                    AppleBarButton(
+                        icon = Icons.Outlined.IosShare,
+                        contentDescription = "Share",
+                        onClick = {
+                            // Share the visible body (title + content) as
+                            // plaintext via Android's standard chooser.
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, fullBodyForSave)
+                                titleDraft.takeIf { it.isNotBlank() }?.let {
+                                    putExtra(Intent.EXTRA_SUBJECT, it)
                                 }
-                                val chooser = Intent.createChooser(sendIntent, null).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                shareContext.startActivity(chooser)
-                            },
+                            }
+                            val chooser = Intent.createChooser(sendIntent, null).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            shareContext.startActivity(chooser)
+                        },
+                    )
+                    Box {
+                        AppleBarButton(icon = Icons.Outlined.MoreHoriz, contentDescription = "More") { menuOpen = true }
+                        DropdownMenu(
+                            expanded = menuOpen,
+                            onDismissRequest = { menuOpen = false },
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
-                            Icon(Icons.Default.Share, contentDescription = "Share")
-                        }
-                        IconButton(onClick = { menuOpen = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "More")
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                             DropdownMenuItem(
-                                text = { Text("Delete note") },
-                                leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
+                                text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                                trailingIcon = {
+                                    Icon(Icons.Outlined.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                                },
                                 onClick = { menuOpen = false; showDeleteDialog = true },
                             )
                         }
-                    },
-                )
-                if (saving) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-            }
+                    }
+                    if (editing || isModified) {
+                        // iOS "Done": commit the edit and drop the keyboard.
+                        AppleBarButton(text = "Done", bold = true, enabled = !saving) {
+                            focusManager.clearFocus()
+                            editSession = false
+                            if (isModified) onSave(fullBodyForSave, isPureAppend, false, spansDraft)
+                        }
+                    }
+                },
+            )
         },
     ) { padding ->
-        Column(
-            modifier = Modifier.fillMaxSize().padding(padding),
-        ) {
-            // Body display: formatted view by default for notes that carry
-            // paragraph styling (headings, lists, checkboxes), plain editor
-            // otherwise. Tapping the formatted view drops into the editor.
-            if (viewMode) {
-                FormattedNoteBody(
-                    fullBody = bodyDraft.text,
-                    titlePrefixLength = 0,
-                    attrSpans = bodyAttrSpans,
-                    attachmentContent = attachmentCache.value,
-                    onTap = { viewMode = false },
-                    onToggleCheckbox = { bodyParaStart ->
-                        val skip = if (fullBodyForSave.contains('\n')) titleDraft.length + 1
-                            else titleDraft.length
-                        val fullPos = bodyParaStart + skip
-                        spansDraft = NoteBodyEditor.toggleCheckbox(
-                            fullBodyForSave, spansDraft, fullPos,
-                        )
-                        // Auto-save the toggle so check state persists.
-                        onSave(fullBodyForSave, false, false, spansDraft)
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                )
-            } else {
+        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .plainClickable {
+                        // Tapping empty paper below the text puts the caret in the body.
+                        if (viewMode) viewMode = false
+                        focusBodyWhenReady = true
+                    }
+                    .padding(horizontal = 20.dp),
+            ) {
+                // Centered date line, as at the top of every Apple note.
+                val dateLine = listOfNotNull(headerDate?.let { noteHeaderTimestamp(it) }, statusText)
+                    .joinToString("  ·  ")
+                if (dateLine.isNotEmpty()) {
+                    Text(
+                        dateLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 12.dp),
+                    )
+                } else {
+                    Spacer(Modifier.height(12.dp))
+                }
+                // Title = first line of the note, rendered in Apple's Title style.
+                // Skipped when the first line is an attachment (drawing-only notes).
+                if (!titleIsAttachment) {
                 BasicTextField(
-                    value = bodyDraft,
-                    onValueChange = { bodyDraft = it },
-                    visualTransformation = remember(bodyAttrSpans) {
-                        FormattingVisualTransformation(bodyAttrSpans)
+                    value = titleDraft,
+                    onValueChange = { v ->
+                        // Return in the title moves into the body, like iOS.
+                        if (v.contains('\n')) {
+                            titleDraft = v.substringBefore('\n')
+                            val rest = v.substringAfter('\n')
+                            if (rest.isNotEmpty()) {
+                                // Keep everything after the break (paste or
+                                // Return mid-title) as the start of the body.
+                                val old = bodyDraft.text
+                                val merged = if (old.isEmpty()) rest else "$rest\n$old"
+                                bodyDraft = androidx.compose.ui.text.input.TextFieldValue(
+                                    merged,
+                                    selection = androidx.compose.ui.text.TextRange(0),
+                                )
+                            }
+                            if (viewMode) viewMode = false
+                            focusBodyWhenReady = true
+                        } else {
+                            titleDraft = v
+                        }
                     },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 16.dp),
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                    textStyle = MaterialTheme.typography.headlineLarge.copy(
                         color = MaterialTheme.colorScheme.onSurface,
                     ),
-                    cursorBrush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                     decorationBox = { inner ->
-                        if (bodyDraft.text.isEmpty()) {
-                            Text(
-                                "Start typing…",
-                                style = MaterialTheme.typography.bodyLarge.copy(
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                ),
-                            )
+                        Box {
+                            if (titleDraft.isEmpty()) {
+                                Text(
+                                    "Title",
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                )
+                            }
+                            inner()
                         }
-                        inner()
                     },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(titleFocus)
+                        .onFocusChanged { titleFocused = it.isFocused },
                 )
-                // Format toolbar — only shown while editing.
+                }
+                Spacer(Modifier.height(6.dp))
+                // Body display: formatted view by default for notes that carry
+                // paragraph styling (headings, lists, checkboxes), plain editor
+                // otherwise. Tapping the formatted view drops into the editor.
+                if (viewMode) {
+                    FormattedNoteBody(
+                        fullBody = bodyDraft.text,
+                        titlePrefixLength = 0,
+                        attrSpans = bodyAttrSpans,
+                        attachmentContent = attachmentCache.value,
+                        fallbackAttachmentNames = noteAttachmentNames,
+                        onDeleteAttachment = deleteAttachmentAt,
+                        onTap = {
+                            viewMode = false
+                            focusBodyWhenReady = true
+                        },
+                        onToggleCheckbox = { bodyParaStart ->
+                            val skip = if (titleIsAttachment) 0
+                                else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
+                                else titleDraft.length
+                            val fullPos = bodyParaStart + skip
+                            spansDraft = NoteBodyEditor.toggleCheckbox(
+                                fullBodyForSave, spansDraft, fullPos,
+                            )
+                            // Auto-save the toggle so check state persists.
+                            onSave(fullBodyForSave, false, false, spansDraft)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else if (bodyDraft.text.contains('\uFFFC')) {
+                    // Editing a note that has attachments: text runs are
+                    // editable fields and images/drawings stay visible (and
+                    // selectable) between them instead of turning into ⧉.
+                    AttachmentAwareEditor(
+                        value = bodyDraft,
+                        onValueChange = { bodyDraft = it },
+                        spans = bodyAttrSpans,
+                        attachmentContent = attachmentCache.value,
+                        fallbackAttachmentNames = noteAttachmentNames,
+                        firstFieldFocus = bodyFocus,
+                        onFocusChange = { focused ->
+                            bodyFocused = focused
+                            if (focused) editSession = true
+                        },
+                        onDeleteAttachment = deleteAttachmentAt,
+                    )
+                } else {
+                    BasicTextField(
+                        value = bodyDraft,
+                        onValueChange = { bodyDraft = it },
+                        visualTransformation = remember(bodyAttrSpans) {
+                            FormattingVisualTransformation(bodyAttrSpans)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 240.dp)
+                            .focusRequester(bodyFocus)
+                            .onFocusChanged {
+                                bodyFocused = it.isFocused
+                                if (it.isFocused) editSession = true
+                            },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                        decorationBox = { inner ->
+                            Box {
+                                if (bodyDraft.text.isEmpty()) {
+                                    Text(
+                                        "Note",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    )
+                                }
+                                inner()
+                            }
+                        },
+                    )
+                }
+                Spacer(Modifier.height(48.dp))
+            }
+            // Format toolbar — only while the body is being edited (keyboard up).
+            if (!viewMode && editing) {
                 FormattingToolbar(
                     titlePrefixLength = if (titleDraft.isEmpty()) 0 else titleDraft.length + 1,
                     bodyValue = bodyDraft,
@@ -1398,28 +1285,26 @@ private fun NoteDetailScreen(
                     },
                 )
             }
-            // Footer: modification date + char count + chord guidance.
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                val modDate = record.stringField("ModificationDate")?.toLongOrNull()
-                Text(
-                    text = modDate?.let { "Modified ${humanRelative(it)}" } ?: "—",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = "${bodyDraft.text.length} chars",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
         }
+    }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text("Changes not saved") },
+            text = { Text("This note couldn't be saved to iCloud. Leave anyway and lose your changes?") },
+            confirmButton = {
+                TextButton(onClick = { showDiscardDialog = false; onBack() }) {
+                    Text("Discard", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showDiscardDialog = false
+                    onSave(fullBodyForSave, isPureAppend, true, spansDraft)
+                }) { Text("Try Again") }
+            },
+        )
     }
 
     if (showDeleteDialog) {
@@ -1451,8 +1336,8 @@ private fun NoteDetailScreen(
 /** Holds decoded payload for an attachment record (table grid, image bytes, etc). */
 sealed class AttachmentContent {
     data class Table(val grid: com.example.applenotes.proto.MergeableDataDecoder.TableGrid) : AttachmentContent()
-    data class Image(val bytes: ByteArray, val mimeHint: String?) : AttachmentContent()
-    data class Generic(val title: String?, val mime: String?) : AttachmentContent()
+    data class Image(val bytes: ByteArray, val mimeHint: String?, val isDrawing: Boolean = false) : AttachmentContent()
+    data class Generic(val title: String?, val mime: String?, val diag: String? = null) : AttachmentContent()
 }
 
 private suspend fun decodeAttachment(
@@ -1468,58 +1353,68 @@ private suspend fun decodeAttachment(
     val title = rec.stringField("TitleEncrypted")?.let {
         runCatching { kotlin.io.encoding.Base64.decode(it).decodeToString() }.getOrNull()
     }
+    val diag = StringBuilder()
     val mergB64 = rec.stringField("MergeableDataEncrypted")
     if (mergB64 != null && (uti?.contains("table", ignoreCase = true) == true || title?.equals("Table", ignoreCase = true) == true)) {
         val grid = com.example.applenotes.proto.MergeableDataDecoder.decodeTableBase64(mergB64)
         if (grid != null) return AttachmentContent.Table(grid)
     }
-    // Image attachment — fetch the Media CKAsset.
-    val isImage = uti?.let {
-        it.startsWith("public.png", ignoreCase = true) ||
-            it.startsWith("public.jpeg", ignoreCase = true) ||
-            it.startsWith("public.heic", ignoreCase = true) ||
-            it.startsWith("public.image", ignoreCase = true) ||
-            it.contains("gallery", ignoreCase = true)
-    } == true
-    if (isImage) {
-        // The Attachment record's "Media" is a CKReference to a Media record
-        // which actually carries the binary as a CKAsset. Follow the reference.
-        val mediaField = rec.rawFields["Media"]
-        val mediaRefName = mediaField?.let {
-            com.example.applenotes.client.extractReferenceRecordName(it)
+    // Pictures: photos, Apple Pencil drawings, scans, PDFs… Gather every
+    // downloadable asset on the attachment record and on the records it
+    // points at (Media, preview images, fallback image), rank them, and keep
+    // the first one that actually decodes as a bitmap.
+    if (AttachmentAssets.wantsPicture(uti)) {
+        android.util.Log.i(
+            "AppleNotesUI",
+            "attachment ${rec.recordName} uti=$uti fields=${rec.rawFields.keys}",
+        )
+        data class Cand(val url: String, val score: Int, val size: Long)
+        val cands = mutableListOf<Cand>()
+        diag.append("uti=").append(uti).append('\n')
+        diag.append("attachment ").append(AttachmentAssets.describeFields(rec.rawFields)).append('\n')
+        for (asset in AttachmentAssets.assets(rec.rawFields)) {
+            cands += Cand(asset.url, AttachmentAssets.score(asset.field, uti), asset.size ?: 0L)
         }
-        android.util.Log.i("AppleNotesUI", "Image attachment ${rec.recordName}: mediaRef=$mediaRefName uti=$uti")
-        if (mediaRefName != null) {
-            val mediaRec = fetchRecord(mediaRefName)
-            // Media record's asset typically lives in field "MediaEncrypted" or "Media".
-            val candidateFields = listOf("MediaEncrypted", "Media", "Asset", "MediaURL")
-            for (fname in candidateFields) {
-                val candidate = mediaRec?.rawFields?.get(fname) ?: continue
-                val downloadUrl = com.example.applenotes.client.extractAssetDownloadUrl(candidate)
-                if (downloadUrl != null) {
-                    val bytes = fetchAssetBytes(downloadUrl)
-                    if (bytes != null) return AttachmentContent.Image(bytes, uti)
-                }
+        val refs = AttachmentAssets.references(rec.rawFields)
+            .filter { AttachmentAssets.isPictureRef(it.field) }
+            .distinctBy { it.recordName }
+            .take(6)
+        for (ref in refs) {
+            val linked = runCatching { fetchRecord(ref.recordName) }.getOrNull() ?: continue
+            android.util.Log.i(
+                "AppleNotesUI",
+                "  ${ref.field} → ${linked.recordType}:${ref.recordName} fields=${linked.rawFields.keys}",
+            )
+            diag.append(ref.field).append(" → ").append(linked.recordType).append(' ')
+                .append(AttachmentAssets.describeFields(linked.rawFields)).append('\n')
+            for (asset in AttachmentAssets.assets(linked.rawFields)) {
+                cands += Cand(
+                    asset.url,
+                    AttachmentAssets.score(asset.field, uti, viaRefField = ref.field),
+                    asset.size ?: 0L,
+                )
             }
         }
-        // Direct asset URL on this record (rare, but check).
-        val direct = mediaField?.let { com.example.applenotes.client.extractAssetDownloadUrl(it) }
-        if (direct != null) {
-            val bytes = fetchAssetBytes(direct)
-            if (bytes != null) return AttachmentContent.Image(bytes, uti)
-        }
-        // Fall back to the first preview if Media isn't downloadable.
-        val previews = rec.rawFields["PreviewImages"] as? kotlinx.serialization.json.JsonObject
-        val firstPreviewUrl = previews?.get("value")?.let {
-            (it as? kotlinx.serialization.json.JsonArray)?.firstOrNull()
-                ?.let { ele -> com.example.applenotes.client.extractAssetDownloadUrl(ele) }
-        }
-        if (firstPreviewUrl != null) {
-            val bytes = fetchAssetBytes(firstPreviewUrl)
-            if (bytes != null) return AttachmentContent.Image(bytes, uti)
+        val ordered = cands
+            .distinctBy { it.url }
+            .sortedWith(compareByDescending<Cand> { it.score }.thenByDescending { it.size })
+            .take(5)
+        diag.append("candidates=").append(ordered.size).append('\n')
+        for (c in ordered) {
+            val bytes = fetchAssetBytes(c.url)
+            if (bytes == null) {
+                diag.append("  score ").append(c.score).append(": download failed\n")
+                continue
+            }
+            diag.append("  score ").append(c.score).append(": ").append(bytes.size).append("B head=")
+                .append(bytes.take(8).joinToString("") { "%02x".format(it) }).append('\n')
+            if (isDecodableImage(bytes)) {
+                return AttachmentContent.Image(bytes, uti, isDrawing = AttachmentAssets.isDrawing(uti))
+            }
+            android.util.Log.i("AppleNotesUI", "  candidate (score ${c.score}, ${bytes.size}B) isn't a bitmap; trying next")
         }
     }
-    return AttachmentContent.Generic(title, uti)
+    return AttachmentContent.Generic(title, uti, diag.toString().takeIf { it.isNotBlank() })
 }
 
 @Composable
@@ -1543,7 +1438,7 @@ private fun AlphaWarningDialog(onAcknowledge: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Notes of Fruit is an unofficial, reverse-engineered, alpha-quality " +
+                    "Notes One is an unofficial, reverse-engineered, alpha-quality " +
                         "Android client for iCloud Notes. It is not affiliated with Apple.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -1580,6 +1475,8 @@ private fun FormattedNoteBody(
     titlePrefixLength: Int,
     attrSpans: List<NoteBodyEditor.AttrSpan>,
     attachmentContent: Map<String, AttachmentContent> = emptyMap(),
+    fallbackAttachmentNames: List<String> = emptyList(),
+    onDeleteAttachment: ((bodyIndex: Int, attachmentRecordName: String?) -> Unit)? = null,
     onTap: () -> Unit,
     onToggleCheckbox: ((paragraphCharStart: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1603,6 +1500,15 @@ private fun FormattedNoteBody(
 
     // Split into paragraphs. Each paragraph is the chars between consecutive
     // newlines (the newline goes WITH its preceding paragraph).
+    // Index of each U+FFFC among all markers in the body → position in the
+    // note-level attachment list.
+    val objOrdinal = remember(fullBody) {
+        val m = HashMap<Int, Int>()
+        var n = 0
+        for ((i, c) in fullBody.withIndex()) if (c == '\uFFFC') m[i] = n++
+        m
+    }
+
     val paragraphs = remember(fullBody) {
         val out = mutableListOf<IntRange>()
         var start = 0
@@ -1621,27 +1527,60 @@ private fun FormattedNoteBody(
 
     Column(
         modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp)
-            .clickable(onClick = onTap),
+            .plainClickable(onClick = onTap),
     ) {
         var listCounter = 0
         for (range in paragraphs) {
-            // Detect an "attachment paragraph" — one whose only visible char is
-            // U+FFFC and whose span carries f12 (attachment_info). Render those
-            // as a labeled card (Table / Image / etc.) instead of inline text.
-            // Mac/iCloud also lay these out as block elements.
-            val attachmentSpan = run {
-                val firstNonNl = (range.first..range.last).firstOrNull {
-                    it < fullBody.length && fullBody[it] != '\n'
-                } ?: return@run null
-                val s = if (firstNonNl < styleAt.size) styleAt[firstNonNl] else null
-                if (s?.isAttachment == true && fullBody[firstNonNl] == '￼') s else null
-            }
-            if (attachmentSpan != null) {
-                val content = attachmentSpan.attachmentRecordName
-                    ?.let { attachmentContent[it] }
-                AttachmentBlock(attachmentSpan, content)
+            // Paragraphs containing U+FFFC (object replacement = attachment
+            // position). Render text runs as text and every marker as an
+            // attachment block, resolving which attachment it is from its
+            // attribute run, or by order from the note's attachment list.
+            val paraEnd = (range.last + 1).coerceAtMost(fullBody.length)
+            val objIdx = (range.first until paraEnd).filter { fullBody[it] == '\uFFFC' }
+            if (objIdx.isNotEmpty()) {
+                var segStart = range.first
+                for (oi in objIdx) {
+                    if (oi > segStart) {
+                        val seg = segStart until oi
+                        val segText = buildParagraphAnnotated(fullBody, seg, styleAt)
+                        if (segText.text.isNotBlank()) {
+                            Text(
+                                segText,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                    val sp = if (oi < styleAt.size) styleAt[oi] else null
+                    val name = sp?.attachmentRecordName?.takeIf { sp.isAttachment }
+                        ?: fallbackAttachmentNames.getOrNull(objOrdinal[oi] ?: -1)
+                    val content = name?.let { attachmentContent[it] }
+                    val shownSpan = if (sp?.isAttachment == true && sp.attachmentRecordName != null) sp
+                        else NoteBodyEditor.AttrSpan(
+                            length = 1,
+                            style = NoteBodyEditor.ParagraphStyle.BODY,
+                            isAttachment = true,
+                            attachmentRecordName = name,
+                            attachmentType = sp?.attachmentType ?: (content as? AttachmentContent.Generic)?.mime,
+                        )
+                    val objPos = oi
+                    AttachmentBlock(
+                        shownSpan, content,
+                        loading = name != null && content == null,
+                        onDelete = onDeleteAttachment?.let { cb -> { cb(objPos, name) } },
+                    )
+                    segStart = oi + 1
+                }
+                if (segStart < paraEnd) {
+                    val tail = buildParagraphAnnotated(fullBody, segStart until paraEnd, styleAt)
+                    if (tail.text.isNotBlank()) {
+                        Text(
+                            tail,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
                 continue
             }
 
@@ -1717,14 +1656,14 @@ private fun FormattedNoteBody(
                     val checked = firstSpan?.checked ?: false
                     Row(verticalAlignment = Alignment.Top) {
                         Icon(
-                            if (checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                            if (checked) Icons.Filled.CheckCircle else Icons.Outlined.Circle,
                             contentDescription = if (checked) "Checked" else "Unchecked",
                             tint = if (checked) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                             modifier = Modifier
-                                .padding(end = 8.dp, top = 2.dp)
-                                .size(28.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .padding(end = 10.dp, top = 1.dp)
+                                .size(22.dp)
+                                .clip(RoundedCornerShape(11.dp))
                                 .clickable(enabled = onToggleCheckbox != null) {
                                     onToggleCheckbox?.invoke(range.first)
                                 },
@@ -1766,11 +1705,20 @@ private fun FormattedNoteBody(
 }
 
 @Composable
-private fun AttachmentBlock(span: NoteBodyEditor.AttrSpan, content: AttachmentContent?) {
+private fun AttachmentBlock(
+    span: NoteBodyEditor.AttrSpan,
+    content: AttachmentContent?,
+    loading: Boolean = false,
+    onDelete: (() -> Unit)? = null,
+) {
     when (content) {
         is AttachmentContent.Table -> TableGridView(content.grid)
-        is AttachmentContent.Image -> ImageView(content)
-        else -> AttachmentPlaceholder(span)
+        is AttachmentContent.Image -> ImageView(content, onDelete)
+        is AttachmentContent.Generic -> AttachmentPlaceholder(
+            span.copy(attachmentType = span.attachmentType ?: content.mime),
+            diag = content.diag,
+        )
+        else -> AttachmentPlaceholder(span, loading = loading)
     }
 }
 
@@ -1836,24 +1784,80 @@ private fun Modifier.androidxBorder(
 )
 
 @Composable
-private fun ImageView(content: AttachmentContent.Image) {
-    val bitmap = remember(content.bytes) {
-        runCatching {
-            android.graphics.BitmapFactory.decodeByteArray(content.bytes, 0, content.bytes.size)
-        }.getOrNull()
-    }
+private fun ImageView(content: AttachmentContent.Image, onDelete: (() -> Unit)? = null) {
+    val bitmap = remember(content.bytes) { decodeScaledBitmap(content.bytes, maxSide = 2048) }
     if (bitmap != null) {
-        androidx.compose.foundation.Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = "Image attachment",
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp)
-                .background(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
-                ),
-        )
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp)
+        // Tapping an image selects it (instead of dropping into the text
+        // editor, where images can't be shown) and opens the actions menu.
+        var selected by remember { mutableStateOf(false) }
+        var confirmDelete by remember { mutableStateOf(false) }
+        androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+            androidx.compose.foundation.Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = if (content.isDrawing) "Drawing" else "Image attachment",
+                contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    // Pencil drawings are dark ink on transparency — give them a
+                    // paper-white canvas so they stay visible in dark mode.
+                    .background(
+                        color = if (content.isDrawing) androidx.compose.ui.graphics.Color.White
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                        shape = shape,
+                    )
+                    .then(
+                        if (selected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, shape)
+                        else Modifier,
+                    )
+                    .clickable { selected = true },
+            )
+            DropdownMenu(
+                expanded = selected,
+                onDismissRequest = { selected = false },
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Copy") },
+                    trailingIcon = { Icon(Icons.Outlined.ContentCopy, contentDescription = null) },
+                    onClick = { selected = false; ImageActions.copy(context, content.bytes) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Save to Photos") },
+                    trailingIcon = { Icon(Icons.Outlined.Download, contentDescription = null) },
+                    onClick = { selected = false; ImageActions.save(context, content.bytes) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Share…") },
+                    trailingIcon = { Icon(Icons.Outlined.IosShare, contentDescription = null) },
+                    onClick = { selected = false; ImageActions.share(context, content.bytes) },
+                )
+                if (onDelete != null) {
+                    DropdownMenuItem(
+                        text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                        trailingIcon = {
+                            Icon(Icons.Outlined.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                        },
+                        onClick = { selected = false; confirmDelete = true },
+                    )
+                }
+            }
+        }
+        if (confirmDelete && onDelete != null) {
+            AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text(if (content.isDrawing) "Delete drawing?" else "Delete image?") },
+                text = { Text("It will be removed from this note on all your devices.") },
+                confirmButton = {
+                    TextButton(onClick = { confirmDelete = false; onDelete() }) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+            )
+        }
     } else {
         AttachmentPlaceholder(NoteBodyEditor.AttrSpan(
             length = 1,
@@ -1865,8 +1869,9 @@ private fun ImageView(content: AttachmentContent.Image) {
 }
 
 @Composable
-private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan) {
+private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan, loading: Boolean = false, diag: String? = null) {
     val (icon, label) = labelForAttachmentType(span.attachmentType)
+    val context = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.foundation.layout.Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1875,6 +1880,15 @@ private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan) {
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
             )
+            .clickable(enabled = diag != null) {
+                // Copy a content-free description of what iCloud returned
+                // (field names/types, sizes, file signatures — no URLs or
+                // note text) so it can be shared for debugging.
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Notes One attachment info", diag))
+                android.widget.Toast.makeText(context, "Attachment info copied", android.widget.Toast.LENGTH_SHORT).show()
+            }
             .padding(horizontal = 12.dp, vertical = 14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1889,7 +1903,11 @@ private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan) {
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                val subtitle = span.attachmentType ?: "attachment"
+                val subtitle = when {
+                    loading -> "Loading…"
+                    diag != null -> "Couldn't load preview — tap to copy info"
+                    else -> span.attachmentType ?: "attachment"
+                }
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
@@ -1911,7 +1929,8 @@ private fun labelForAttachmentType(uti: String?): Pair<String, String> = when {
         uti.startsWith("public.jpeg", ignoreCase = true) ||
         uti.startsWith("public.heic", ignoreCase = true) -> "🖼" to "Image"
     uti.contains("sketch", ignoreCase = true) ||
-        uti.contains("drawing", ignoreCase = true) -> "✏️" to "Drawing"
+        uti.contains("drawing", ignoreCase = true) ||
+        uti.contains("paper", ignoreCase = true) -> "✏️" to "Drawing"
     uti.contains("map", ignoreCase = true) -> "🗺" to "Map"
     uti.startsWith("public.url", ignoreCase = true) ||
         uti.contains("link", ignoreCase = true) -> "🔗" to "Link preview"
@@ -1968,7 +1987,7 @@ private fun buildParagraphAnnotated(
         // already being rendered as an attachment card (the caller checks
         // that and skips this codepath); show a small marker so the position
         // isn't invisible.
-        val display = if (span?.isAttachment == true) sub.replace('￼', '⧉') else sub
+        val display = sub.replace('\uFFFC', '⧉')
         val style = inlineSpanStyle(span)
         if (span?.linkUrl != null) {
             val link = LinkAnnotation.Url(
@@ -2425,7 +2444,8 @@ private class FormattingVisualTransformation(
                 perChar.getOrNull(j) === perChar.getOrNull(i)
             ) j++
             val span = perChar.getOrNull(i)
-            val sub = raw.substring(i, j)
+            // Same-length swap keeps the offset mapping intact.
+            val sub = raw.substring(i, j).replace('\uFFFC', '⧉')
             val style = paragraphSpanStyle(span) merge inlineSpanStyle(span)
             if (style != null) {
                 builder.withStyle(style) { append(sub) }
@@ -2570,4 +2590,168 @@ private fun attrSpansAfter(
         }
     }
     return out
+}
+
+/** True if [bytes] is something BitmapFactory can decode (PNG/JPEG/HEIC/WebP…). */
+private fun isDecodableImage(bytes: ByteArray): Boolean {
+    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    runCatching { android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o) }
+    return o.outWidth > 0 && o.outHeight > 0
+}
+
+/** Decode with power-of-two downsampling so big photos don't blow the heap. */
+private fun decodeScaledBitmap(bytes: ByteArray, maxSide: Int): android.graphics.Bitmap? = runCatching {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+}.getOrNull()
+
+/** Drop the character at [pos] from an AttrSpan list (removing emptied spans). */
+internal fun removeCharFromSpans(spans: List<NoteBodyEditor.AttrSpan>, pos: Int): List<NoteBodyEditor.AttrSpan> {
+    val out = ArrayList<NoteBodyEditor.AttrSpan>(spans.size)
+    var start = 0
+    for (sp in spans) {
+        val end = start + sp.length
+        if (pos in start until end) {
+            if (sp.length > 1) out += sp.copy(length = sp.length - 1)
+        } else {
+            out += sp
+        }
+        start = end
+    }
+    return out
+}
+
+/** One piece of a body being edited: an editable text run or an attachment. */
+internal sealed class EditBlock {
+    /** Editable text [start, end). [glue] is inserted before typed text (e.g. "\n" after a trailing image). */
+    data class TextRun(val start: Int, val end: Int, val glue: String = "") : EditBlock()
+    /** Attachment anchored at [pos] (U+FFFC); the block swallows adjacent newlines [start, end). */
+    data class Obj(val pos: Int, val start: Int, val end: Int, val ordinal: Int) : EditBlock()
+}
+
+internal fun splitAroundAttachments(text: String): List<EditBlock> {
+    val out = mutableListOf<EditBlock>()
+    var prevEnd = 0
+    var ordinal = 0
+    for (p in text.indices) {
+        if (text[p] != '\uFFFC') continue
+        val start = if (p > prevEnd && text[p - 1] == '\n') p - 1 else p
+        val end = if (p + 1 < text.length && text[p + 1] == '\n') p + 2 else p + 1
+        if (start > prevEnd) out += EditBlock.TextRun(prevEnd, start)
+        out += EditBlock.Obj(p, start, end, ordinal++)
+        prevEnd = end
+    }
+    // Always leave a field after the last attachment so the user can type below it.
+    val glue = if (prevEnd == text.length && text.isNotEmpty() && text.last() != '\n') "\n" else ""
+    out += EditBlock.TextRun(prevEnd, text.length, glue)
+    return out
+}
+
+/** Slice an AttrSpan list (covering the whole body) to the range [start, end). */
+private fun sliceSpans(spans: List<NoteBodyEditor.AttrSpan>, start: Int, end: Int): List<NoteBodyEditor.AttrSpan> {
+    val out = mutableListOf<NoteBodyEditor.AttrSpan>()
+    var pos = 0
+    for (sp in spans) {
+        val s0 = maxOf(pos, start)
+        val e0 = minOf(pos + sp.length, end)
+        if (e0 > s0) out += sp.copy(length = e0 - s0)
+        pos += sp.length
+        if (pos >= end) break
+    }
+    return out
+}
+
+@Composable
+private fun AttachmentAwareEditor(
+    value: androidx.compose.ui.text.input.TextFieldValue,
+    onValueChange: (androidx.compose.ui.text.input.TextFieldValue) -> Unit,
+    spans: List<NoteBodyEditor.AttrSpan>,
+    attachmentContent: Map<String, AttachmentContent>,
+    fallbackAttachmentNames: List<String>,
+    firstFieldFocus: FocusRequester,
+    onFocusChange: (Boolean) -> Unit,
+    onDeleteAttachment: (Int, String?) -> Unit,
+) {
+    val text = value.text
+    val blocks = remember(text) { splitAroundAttachments(text) }
+    val perChar = remember(text, spans) { NoteBodyEditor.expandSpansToChars(text, spans) }
+    var focusedBlock by remember { mutableStateOf(-1) }
+    val firstTextIdx = blocks.indexOfFirst { it is EditBlock.TextRun }
+    val lastIdx = blocks.lastIndex
+    Column(Modifier.fillMaxWidth()) {
+        blocks.forEachIndexed { bi, block ->
+            when (block) {
+                is EditBlock.Obj -> {
+                    val sp = perChar.getOrNull(block.pos)
+                    val name = sp?.attachmentRecordName?.takeIf { sp.isAttachment }
+                        ?: fallbackAttachmentNames.getOrNull(block.ordinal)
+                    val content = name?.let { attachmentContent[it] }
+                    val shown = if (sp?.isAttachment == true && sp.attachmentRecordName != null) sp
+                        else NoteBodyEditor.AttrSpan(
+                            length = 1,
+                            style = NoteBodyEditor.ParagraphStyle.BODY,
+                            isAttachment = true,
+                            attachmentRecordName = name,
+                            attachmentType = sp?.attachmentType ?: (content as? AttachmentContent.Generic)?.mime,
+                        )
+                    val pos = block.pos
+                    AttachmentBlock(
+                        shown, content,
+                        loading = name != null && content == null,
+                        onDelete = { onDeleteAttachment(pos, name) },
+                    )
+                }
+                is EditBlock.TextRun -> {
+                    val segText = text.substring(block.start, block.end)
+                    fun toLocal(i: Int) = (i - block.start).coerceIn(0, segText.length)
+                    val localSel = androidx.compose.ui.text.TextRange(
+                        toLocal(value.selection.start), toLocal(value.selection.end),
+                    )
+                    val localComp = value.composition?.takeIf {
+                        focusedBlock == bi && it.start >= block.start && it.end <= block.end
+                    }?.let { androidx.compose.ui.text.TextRange(it.start - block.start, it.end - block.start) }
+                    val local = androidx.compose.ui.text.input.TextFieldValue(segText, localSel, localComp)
+                    val transformation = remember(spans, block.start, block.end) {
+                        FormattingVisualTransformation(sliceSpans(spans, block.start, block.end))
+                    }
+                    BasicTextField(
+                        value = local,
+                        onValueChange = { v ->
+                            val glue = if (v.text.isNotEmpty()) block.glue else ""
+                            val newText = text.substring(0, block.start) + glue + v.text + text.substring(block.end)
+                            val off = block.start + glue.length
+                            onValueChange(
+                                androidx.compose.ui.text.input.TextFieldValue(
+                                    newText,
+                                    androidx.compose.ui.text.TextRange(v.selection.start + off, v.selection.end + off),
+                                    v.composition?.let { androidx.compose.ui.text.TextRange(it.start + off, it.end + off) },
+                                ),
+                            )
+                        },
+                        visualTransformation = transformation,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (bi == lastIdx) Modifier.heightIn(min = 120.dp) else Modifier)
+                            .then(if (bi == firstTextIdx) Modifier.focusRequester(firstFieldFocus) else Modifier)
+                            .onFocusChanged {
+                                if (it.isFocused) {
+                                    focusedBlock = bi
+                                    onFocusChange(true)
+                                } else if (focusedBlock == bi) {
+                                    focusedBlock = -1
+                                    onFocusChange(false)
+                                }
+                            },
+                    )
+                }
+            }
+        }
+    }
 }

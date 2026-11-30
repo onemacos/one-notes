@@ -36,44 +36,70 @@ jobs:
             echo "name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Load private signing key (if configured)
+        id: key
+        env:
+          KS_B64: ${{ secrets.NOTES_ONE_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/notes-one.jks"
+            echo "path=$RUNNER_TEMP/notes-one.jks" >> "$GITHUB_OUTPUT"
+            echo "private=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::NOTES_ONE_KEYSTORE_B64 not set — signing with the PUBLIC alpha key"
+            echo "private=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build release APK
+        env:
+          NOTES_ONE_KEYSTORE_PATH: ${{ steps.key.outputs.path }}
+          NOTES_ONE_KEYSTORE_PASSWORD: ${{ secrets.NOTES_ONE_KEYSTORE_PASSWORD }}
+          NOTES_ONE_KEY_ALIAS: ${{ secrets.NOTES_ONE_KEY_ALIAS }}
+          NOTES_ONE_KEY_PASSWORD: ${{ secrets.NOTES_ONE_KEY_PASSWORD }}
         run: ./gradlew :app:assembleRelease --no-daemon
 
       - name: Rename APK
         run: |
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk \
-             out/notes-of-fruit-${{ steps.tag.outputs.name }}.apk
+             out/notes-one-${{ steps.tag.outputs.name }}.apk
 
       - name: Upload as workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: notes-of-fruit-${{ steps.tag.outputs.name }}
-          path: out/notes-of-fruit-${{ steps.tag.outputs.name }}.apk
+          name: notes-one-${{ steps.tag.outputs.name }}
+          path: out/notes-one-${{ steps.tag.outputs.name }}.apk
           if-no-files-found: error
 
       - name: Create / update GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
-          name: ${{ steps.tag.outputs.name }}
+          name: Notes One ${{ steps.tag.outputs.name }}
+          prerelease: ${{ contains(steps.tag.outputs.name, 'beta') || contains(steps.tag.outputs.name, 'alpha') }}
+          # Created as a draft: visible only to repo maintainers until
+          # someone clicks "Publish release" on GitHub.
+          draft: true
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: out/notes-of-fruit-${{ steps.tag.outputs.name }}.apk
+          files: out/notes-one-${{ steps.tag.outputs.name }}.apk
           body: |
-            ## ⚠️ Alpha — install at your own risk
+            ## 🍍 Notes One — beta
 
-            Notes of Fruit is an unofficial, reverse-engineered Android client
-            for iCloud Notes. It might corrupt, duplicate, or delete notes in
-            your iCloud account; drop formatting in subtle ways when round-
-            tripping through Mac; or stop working at any time if Apple changes
-            their API. See the [README](https://github.com/${{ github.repository }}#%EF%B8%8F-use-at-your-own-risk).
+            Unofficial Android client for Apple Notes (iCloud). Beta software:
+            back up important notes (e.g. export from a Mac) before editing
+            them here. It may break if Apple changes iCloud.
 
-            **Install:** download `notes-of-fruit-${{ steps.tag.outputs.name }}.apk`
-            below, transfer to your Android device, and install (you may need
-            to enable "Install unknown apps" for your file manager / browser).
-            Min Android version: 8.0 (API 26).
+            **Install:** download `notes-one-${{ steps.tag.outputs.name }}.apk`
+            below and open it on your phone (allow "Install unknown apps" for
+            your browser/file manager if asked). Android 8.0+.
+            If an older Notes One / Notes of Fruit build is installed, uninstall
+            it first.
 
-            The APK is signed with the project's debug keystore — Play Store
-            distribution will require a real keystore rotation in a future
-            release.
+            **Privacy:** the app talks only to Apple's iCloud servers. No
+            analytics, tracking or crash reporting.
+
+            Signing key: ${{ steps.key.outputs.private == 'true' && 'private project key' || '⚠️ public alpha key (not tamper-proof)' }}

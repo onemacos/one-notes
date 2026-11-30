@@ -5,13 +5,25 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:windowSoftInputMode="adjustResize"
         android:theme="@style/Theme.MyApplication">
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -22,25 +34,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Debug-driven receiver. Lets `adb shell am broadcast` invoke iCloud
-             Notes operations (list / lookup / append) without going through
-             the UI. Enables closed-loop testing alongside the `memo` CLI. -->
-        <receiver
-            android:name=".debug.DebugReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.example.applenotes.LIST" />
-                <action android:name="com.example.applenotes.LOOKUP" />
-                <action android:name="com.example.applenotes.LOOKUP_BY_TITLE" />
-                <action android:name="com.example.applenotes.APPEND" />
-                <action android:name="com.example.applenotes.APPEND_BY_TITLE" />
-                <action android:name="com.example.applenotes.SET_BODY_BY_TITLE" />
-                <action android:name="com.example.applenotes.DELETE_BY_TITLE" />
-                <action android:name="com.example.applenotes.DUMP_BY_TITLE" />
-                <action android:name="com.example.applenotes.DUMP_RECORD" />
-                <action android:name="com.example.applenotes.CREATE" />
-            </intent-filter>
-        </receiver>
     </application>
 
 </manifest>

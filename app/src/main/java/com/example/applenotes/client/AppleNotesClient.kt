@@ -1,7 +1,10 @@
 package com.example.applenotes.client
 
 import android.util.Log
+import com.example.applenotes.auth.AppleNotesSession
+import com.example.applenotes.auth.CookieReader
 import com.example.applenotes.auth.ICloudSession
+import com.example.applenotes.auth.SessionExpiredException
 import com.example.applenotes.auth.LENIENT_JSON
 import com.example.applenotes.auth.USER_AGENT
 import com.example.applenotes.proto.NoteBodyEditor
@@ -74,8 +77,12 @@ data class NoteRecord(
  */
 class AppleNotesClient(
     private val httpClient: HttpClient,
-    private val session: ICloudSession,
+    initialSession: ICloudSession,
 ) {
+    /** May be replaced by [revalidate] if iCloud rotates the session mid-use. */
+    private var session: ICloudSession = initialSession
+    private val cookies = CookieReader()
+
     suspend fun fetchRecents(limit: Int = 50): List<NoteSummary> {
         // CloudKit's "recents" SearchIndex paginates aggressively (returns ~13
         // records per page even when we ask for more). It hands back a
@@ -317,18 +324,59 @@ class AppleNotesClient(
      * URL with the session's auth so we just GET it with our cookie jar.
      */
     suspend fun fetchAssetBytes(downloadUrl: String): ByteArray? = runCatching {
-        val response: HttpResponse = httpClient.get(downloadUrl) {
+        // CloudKit hands back URLs with a `${f}` filename placeholder; the
+        // download 404s unless it's filled in.
+        val url = AttachmentAssets.resolveUrl(downloadUrl)
+        val response: HttpResponse = httpClient.get(url) {
             headers {
                 append(HttpHeaders.UserAgent, USER_AGENT)
-                append(HttpHeaders.Cookie, session.cookieHeader)
+                cookies.cookieHeader()?.let { append(HttpHeaders.Cookie, it) }
             }
         }
         if (response.status.value !in 200..299) {
-            Log.w(TAG, "fetchAssetBytes HTTP ${response.status.value} for $downloadUrl")
+            Log.w(TAG, "fetchAssetBytes HTTP ${response.status.value} for ${url.take(120)}")
             return@runCatching null
         }
         response.body<ByteArray>()
     }.getOrNull()
+
+    /**
+     * Permanently delete an attachment's iCloud records — the Attachment
+     * itself plus the picture records it owns (Media, preview / fallback
+     * images) — so the file stops using iCloud storage. Call only AFTER the
+     * note text no longer contains the attachment's U+FFFC anchor.
+     * Returns how many records were deleted.
+     */
+    suspend fun deleteAttachment(attachmentRecordName: String): Int {
+        val att = lookupNote(attachmentRecordName)
+        val owned = AttachmentAssets.references(att.rawFields)
+            .filter { AttachmentAssets.isPictureRef(it.field) }
+            .map { it.recordName }
+            .distinct()
+            .filter { it != attachmentRecordName }
+        val records = listOf(att) + owned.mapNotNull { rn -> runCatching { lookupNote(rn) }.getOrNull() }
+        val payload: JsonObject = buildJsonObject {
+            put("zoneID", buildJsonObject { put("zoneName", "Notes") })
+            putJsonArray("operations") {
+                for (r in records) {
+                    add(buildJsonObject {
+                        put("operationType", "forceDelete")
+                        put("record", buildJsonObject {
+                            put("recordName", r.recordName)
+                            r.recordType?.let { put("recordType", it) }
+                            r.recordChangeTag?.let { put("recordChangeTag", it) }
+                        })
+                    })
+                }
+            }
+        }
+        Log.i(TAG, "deleteAttachment: ${records.map { "${it.recordType}:${it.recordName}" }}")
+        val (status, raw) = postJson("/records/modify", payload)
+        Log.i(TAG, "deleteAttachment response: HTTP $status body[0..400]=${raw.take(400)}")
+        if (status !in 200..299) error("CloudKit deleteAttachment HTTP $status: ${raw.take(400)}")
+        val parsed = LENIENT_JSON.decodeFromString(QueryResponse.serializer(), raw)
+        return parsed.records.orEmpty().count { it.serverErrorCode == null }
+    }
 
     suspend fun deleteNote(recordName: String, recordChangeTag: String): String {
         val payload: JsonObject = buildJsonObject {
@@ -465,6 +513,11 @@ class AppleNotesClient(
         // Without it, Mac's local cache can diverge from iCloud (we observed
         // duplication after Android append on multi-substring typed notes).
         replicaVersionPassThroughB64: String? = null,
+        // Called on CONFLICT with the freshly fetched record. Must return
+        // body bytes re-derived from the FRESH base (keeping the other
+        // device's edit), or throw NoteConflictException if the edits can't
+        // be merged. When null we fall back to the old tag-only retry.
+        rebase: (suspend (fresh: NoteRecord) -> String)? = null,
     ): NoteRecord {
         // Try once with the caller's tag; on CONFLICT (oplock — Mac's
         // notesync silently bumped the tag after merging the previous
@@ -482,6 +535,7 @@ class AppleNotesClient(
         var attempt = 0
         var tag = recordChangeTag
         var replicaB64 = replicaVersionPassThroughB64
+        var bodyB64 = newTextDataEncryptedB64
         while (true) {
             attempt++
             val payload: JsonObject = buildJsonObject {
@@ -496,7 +550,7 @@ class AppleNotesClient(
                             put("fields", buildJsonObject {
                                 put("TextDataEncrypted", buildJsonObject {
                                     put("type", "ENCRYPTED_BYTES")
-                                    put("value", newTextDataEncryptedB64)
+                                    put("value", bodyB64)
                                 })
                                 if (newTitle != null) {
                                     put("TitleEncrypted", buildJsonObject {
@@ -523,11 +577,11 @@ class AppleNotesClient(
             }
             Log.i(
                 TAG,
-                "modifyNoteBody[a$attempt]: rec=$recordName tag=$tag b64.len=${newTextDataEncryptedB64.length} " +
+                "modifyNoteBody[a$attempt]: rec=$recordName tag=$tag b64.len=${bodyB64.length} " +
                     "title=${newTitle?.let { "'${it.take(40)}'" } ?: "<unchanged>"} " +
                     "snippet=${newSnippet?.let { "'${it.take(40)}'" } ?: "<unchanged>"}",
             )
-            Log.i(TAG, "modifyNoteBody SENT proto: ${NoteBodyEditor.summarizeBase64(newTextDataEncryptedB64)}")
+            Log.i(TAG, "modifyNoteBody SENT proto: ${NoteBodyEditor.summarizeBase64(bodyB64)}")
             val t0 = System.currentTimeMillis()
             val (status, raw) = postJson("/records/modify", payload)
             val elapsed = System.currentTimeMillis() - t0
@@ -550,6 +604,11 @@ class AppleNotesClient(
                         ?: error("modifyNoteBody refetch returned no recordChangeTag for $recordName")
                     tag = newTag
                     replicaB64 = fresh.stringField("ReplicaIDToNotesVersionDataEncrypted") ?: replicaB64
+                    if (rebase != null) {
+                        // Re-derive our bytes against the fresh body so a
+                        // concurrent Mac/iPhone edit isn't overwritten.
+                        bodyB64 = rebase(fresh)
+                    }
                     Log.i(TAG, "modifyNoteBody retry with fresh tag=$tag")
                     continue
                 }
@@ -557,7 +616,7 @@ class AppleNotesClient(
                 error("modifyNoteBody per-record error: $serverErr reason=${rec.reason ?: "?"}")
             }
             // Success — fall through to record handling below.
-            return finishModifyNoteBody(recordName, rec, newTextDataEncryptedB64)
+            return finishModifyNoteBody(recordName, rec, bodyB64)
         }
     }
 
@@ -645,7 +704,34 @@ class AppleNotesClient(
         }
     }
 
+    /**
+     * POST to CloudKit. On 401/421 (stale web session) re-run /validate —
+     * which rotates the auth cookies into the jar — and retry once. If iCloud
+     * rejects the session outright, throw [SessionExpiredException] so the UI
+     * can send the user to sign in instead of showing a raw error.
+     */
     private suspend fun postJson(relPath: String, payload: JsonObject): Pair<Int, String> {
+        val first = postJsonOnce(relPath, payload)
+        if (first.first !in AUTH_FAILURE_CODES) return first
+        Log.w(TAG, "CloudKit $relPath HTTP ${first.first} — revalidating session")
+        revalidate()
+        val second = postJsonOnce(relPath, payload)
+        if (second.first in AUTH_FAILURE_CODES) {
+            throw SessionExpiredException("iCloud session expired (HTTP ${second.first}).")
+        }
+        return second
+    }
+
+    private suspend fun revalidate() {
+        val fresh = AppleNotesSession(httpClient, cookies).bootstrap().getOrElse { e ->
+            if (e is SessionExpiredException) throw e
+            throw SessionExpiredException("Couldn't refresh the iCloud session: ${e.message}")
+        }
+        session = fresh
+        Log.i(TAG, "session revalidated; ckdatabasews=${fresh.ckdatabasewsUrl}")
+    }
+
+    private suspend fun postJsonOnce(relPath: String, payload: JsonObject): Pair<Int, String> {
         val url = buildString {
             append(session.ckdatabasewsUrl)
             append("/database/1/com.apple.notes/production/private")
@@ -659,7 +745,7 @@ class AppleNotesClient(
         }
         val response = httpClient.post(url) {
             headers {
-                append(HttpHeaders.Cookie, session.cookieHeader)
+                cookies.cookieHeader()?.let { append(HttpHeaders.Cookie, it) }
                 append(HttpHeaders.Origin, "https://www.icloud.com")
                 append(HttpHeaders.Referrer, "https://www.icloud.com/")
                 append(HttpHeaders.UserAgent, USER_AGENT)
@@ -667,7 +753,12 @@ class AppleNotesClient(
             contentType(ContentType.Application.Json)
             setBody(LENIENT_JSON.encodeToString(JsonObject.serializer(), payload))
         }
+        cookies.absorb(response)
         return response.status.value to response.body<String>()
+    }
+
+    private companion object {
+        val AUTH_FAILURE_CODES = setOf(401, 421)
     }
 }
 
