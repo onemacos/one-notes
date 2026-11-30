@@ -862,7 +862,7 @@ private fun NoteDetailScreen(
             it.isAttachment ||
                 (it.style != NoteBodyEditor.ParagraphStyle.BODY &&
                     it.style != NoteBodyEditor.ParagraphStyle.TITLE)
-        }
+        } || originalBody.contains('\uFFFC')
     }
     var viewMode by remember(record.recordName, record.recordChangeTag) {
         mutableStateOf(hasRichFormatting && initialBody.isNotEmpty())
@@ -895,6 +895,16 @@ private fun NoteDetailScreen(
         attrSpansAfter(spansDraft, skip)
     }
 
+    // The Note record also lists its attachments in order. Used when a U+FFFC
+    // in the text has no attachment id in its attribute run (otherwise the
+    // reader showed a bare "OBJ" box and never loaded the drawing).
+    val noteAttachmentNames = remember(record.recordName, record.recordChangeTag) {
+        AttachmentAssets.references(record.rawFields)
+            .filter { it.field.contains("attachment", ignoreCase = true) }
+            .map { it.recordName }
+            .distinct()
+    }
+
     // Resolve attachment cards. For each AttrSpan with isAttachment + recordName
     // we kick off an async lookup, decode the result by attachment type
     // ("com.apple.notes.table" → table grid; "public.png/jpeg/heic" → image
@@ -905,10 +915,15 @@ private fun NoteDetailScreen(
     LaunchedEffect(record.recordName, record.recordChangeTag, onFetchAttachment) {
         val fetcher = onFetchAttachment ?: return@LaunchedEffect
         val assetFetcher = onFetchAsset ?: { _ -> null }
-        val recordNames = bodyAttrSpans.mapNotNull { it.attachmentRecordName }.toSet()
+        val recordNames = (bodyAttrSpans.mapNotNull { it.attachmentRecordName } + noteAttachmentNames).toSet()
         for (rn in recordNames) {
             if (attachmentCache.value.containsKey(rn)) continue
-            val rec = runCatching { fetcher(rn) }.getOrNull() ?: continue
+            val rec = runCatching { fetcher(rn) }.getOrNull()
+            if (rec == null) {
+                attachmentCache.value = attachmentCache.value +
+                    (rn to AttachmentContent.Generic(null, null, "lookup failed for attachment record"))
+                continue
+            }
             val content = decodeAttachment(rec, assetFetcher, fetcher)
             if (content != null) {
                 attachmentCache.value = attachmentCache.value + (rn to content)
@@ -1129,6 +1144,7 @@ private fun NoteDetailScreen(
                         titlePrefixLength = 0,
                         attrSpans = bodyAttrSpans,
                         attachmentContent = attachmentCache.value,
+                        fallbackAttachmentNames = noteAttachmentNames,
                         onTap = {
                             viewMode = false
                             focusBodyWhenReady = true
@@ -1245,7 +1261,7 @@ private fun NoteDetailScreen(
 sealed class AttachmentContent {
     data class Table(val grid: com.example.applenotes.proto.MergeableDataDecoder.TableGrid) : AttachmentContent()
     data class Image(val bytes: ByteArray, val mimeHint: String?, val isDrawing: Boolean = false) : AttachmentContent()
-    data class Generic(val title: String?, val mime: String?) : AttachmentContent()
+    data class Generic(val title: String?, val mime: String?, val diag: String? = null) : AttachmentContent()
 }
 
 private suspend fun decodeAttachment(
@@ -1261,6 +1277,7 @@ private suspend fun decodeAttachment(
     val title = rec.stringField("TitleEncrypted")?.let {
         runCatching { kotlin.io.encoding.Base64.decode(it).decodeToString() }.getOrNull()
     }
+    val diag = StringBuilder()
     val mergB64 = rec.stringField("MergeableDataEncrypted")
     if (mergB64 != null && (uti?.contains("table", ignoreCase = true) == true || title?.equals("Table", ignoreCase = true) == true)) {
         val grid = com.example.applenotes.proto.MergeableDataDecoder.decodeTableBase64(mergB64)
@@ -1277,6 +1294,8 @@ private suspend fun decodeAttachment(
         )
         data class Cand(val url: String, val score: Int, val size: Long)
         val cands = mutableListOf<Cand>()
+        diag.append("uti=").append(uti).append('\n')
+        diag.append("attachment ").append(AttachmentAssets.describeFields(rec.rawFields)).append('\n')
         for (asset in AttachmentAssets.assets(rec.rawFields)) {
             cands += Cand(asset.url, AttachmentAssets.score(asset.field, uti), asset.size ?: 0L)
         }
@@ -1290,6 +1309,8 @@ private suspend fun decodeAttachment(
                 "AppleNotesUI",
                 "  ${ref.field} → ${linked.recordType}:${ref.recordName} fields=${linked.rawFields.keys}",
             )
+            diag.append(ref.field).append(" → ").append(linked.recordType).append(' ')
+                .append(AttachmentAssets.describeFields(linked.rawFields)).append('\n')
             for (asset in AttachmentAssets.assets(linked.rawFields)) {
                 cands += Cand(
                     asset.url,
@@ -1302,15 +1323,22 @@ private suspend fun decodeAttachment(
             .distinctBy { it.url }
             .sortedWith(compareByDescending<Cand> { it.score }.thenByDescending { it.size })
             .take(5)
+        diag.append("candidates=").append(ordered.size).append('\n')
         for (c in ordered) {
-            val bytes = fetchAssetBytes(c.url) ?: continue
+            val bytes = fetchAssetBytes(c.url)
+            if (bytes == null) {
+                diag.append("  score ").append(c.score).append(": download failed\n")
+                continue
+            }
+            diag.append("  score ").append(c.score).append(": ").append(bytes.size).append("B head=")
+                .append(bytes.take(8).joinToString("") { "%02x".format(it) }).append('\n')
             if (isDecodableImage(bytes)) {
                 return AttachmentContent.Image(bytes, uti, isDrawing = AttachmentAssets.isDrawing(uti))
             }
             android.util.Log.i("AppleNotesUI", "  candidate (score ${c.score}, ${bytes.size}B) isn't a bitmap; trying next")
         }
     }
-    return AttachmentContent.Generic(title, uti)
+    return AttachmentContent.Generic(title, uti, diag.toString().takeIf { it.isNotBlank() })
 }
 
 @Composable
@@ -1371,6 +1399,7 @@ private fun FormattedNoteBody(
     titlePrefixLength: Int,
     attrSpans: List<NoteBodyEditor.AttrSpan>,
     attachmentContent: Map<String, AttachmentContent> = emptyMap(),
+    fallbackAttachmentNames: List<String> = emptyList(),
     onTap: () -> Unit,
     onToggleCheckbox: ((paragraphCharStart: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1394,6 +1423,15 @@ private fun FormattedNoteBody(
 
     // Split into paragraphs. Each paragraph is the chars between consecutive
     // newlines (the newline goes WITH its preceding paragraph).
+    // Index of each U+FFFC among all markers in the body → position in the
+    // note-level attachment list.
+    val objOrdinal = remember(fullBody) {
+        val m = HashMap<Int, Int>()
+        var n = 0
+        for ((i, c) in fullBody.withIndex()) if (c == '\uFFFC') m[i] = n++
+        m
+    }
+
     val paragraphs = remember(fullBody) {
         val out = mutableListOf<IntRange>()
         var start = 0
@@ -1416,21 +1454,51 @@ private fun FormattedNoteBody(
     ) {
         var listCounter = 0
         for (range in paragraphs) {
-            // Detect an "attachment paragraph" — one whose only visible char is
-            // U+FFFC and whose span carries f12 (attachment_info). Render those
-            // as a labeled card (Table / Image / etc.) instead of inline text.
-            // Mac/iCloud also lay these out as block elements.
-            val attachmentSpan = run {
-                val firstNonNl = (range.first..range.last).firstOrNull {
-                    it < fullBody.length && fullBody[it] != '\n'
-                } ?: return@run null
-                val s = if (firstNonNl < styleAt.size) styleAt[firstNonNl] else null
-                if (s?.isAttachment == true && fullBody[firstNonNl] == '￼') s else null
-            }
-            if (attachmentSpan != null) {
-                val content = attachmentSpan.attachmentRecordName
-                    ?.let { attachmentContent[it] }
-                AttachmentBlock(attachmentSpan, content)
+            // Paragraphs containing U+FFFC (object replacement = attachment
+            // position). Render text runs as text and every marker as an
+            // attachment block, resolving which attachment it is from its
+            // attribute run, or by order from the note's attachment list.
+            val paraEnd = (range.last + 1).coerceAtMost(fullBody.length)
+            val objIdx = (range.first until paraEnd).filter { fullBody[it] == '\uFFFC' }
+            if (objIdx.isNotEmpty()) {
+                var segStart = range.first
+                for (oi in objIdx) {
+                    if (oi > segStart) {
+                        val seg = segStart until oi
+                        val segText = buildParagraphAnnotated(fullBody, seg, styleAt)
+                        if (segText.text.isNotBlank()) {
+                            Text(
+                                segText,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                    val sp = if (oi < styleAt.size) styleAt[oi] else null
+                    val name = sp?.attachmentRecordName?.takeIf { sp.isAttachment }
+                        ?: fallbackAttachmentNames.getOrNull(objOrdinal[oi] ?: -1)
+                    val content = name?.let { attachmentContent[it] }
+                    val shownSpan = if (sp?.isAttachment == true && sp.attachmentRecordName != null) sp
+                        else NoteBodyEditor.AttrSpan(
+                            length = 1,
+                            style = NoteBodyEditor.ParagraphStyle.BODY,
+                            isAttachment = true,
+                            attachmentRecordName = name,
+                            attachmentType = sp?.attachmentType ?: (content as? AttachmentContent.Generic)?.mime,
+                        )
+                    AttachmentBlock(shownSpan, content, loading = name != null && content == null)
+                    segStart = oi + 1
+                }
+                if (segStart < paraEnd) {
+                    val tail = buildParagraphAnnotated(fullBody, segStart until paraEnd, styleAt)
+                    if (tail.text.isNotBlank()) {
+                        Text(
+                            tail,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
                 continue
             }
 
@@ -1555,11 +1623,15 @@ private fun FormattedNoteBody(
 }
 
 @Composable
-private fun AttachmentBlock(span: NoteBodyEditor.AttrSpan, content: AttachmentContent?) {
+private fun AttachmentBlock(span: NoteBodyEditor.AttrSpan, content: AttachmentContent?, loading: Boolean = false) {
     when (content) {
         is AttachmentContent.Table -> TableGridView(content.grid)
         is AttachmentContent.Image -> ImageView(content)
-        else -> AttachmentPlaceholder(span)
+        is AttachmentContent.Generic -> AttachmentPlaceholder(
+            span.copy(attachmentType = span.attachmentType ?: content.mime),
+            diag = content.diag,
+        )
+        else -> AttachmentPlaceholder(span, loading = loading)
     }
 }
 
@@ -1656,8 +1728,9 @@ private fun ImageView(content: AttachmentContent.Image) {
 }
 
 @Composable
-private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan) {
+private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan, loading: Boolean = false, diag: String? = null) {
     val (icon, label) = labelForAttachmentType(span.attachmentType)
+    val context = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.foundation.layout.Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1666,6 +1739,15 @@ private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan) {
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
             )
+            .clickable(enabled = diag != null) {
+                // Copy a content-free description of what iCloud returned
+                // (field names/types, sizes, file signatures — no URLs or
+                // note text) so it can be shared for debugging.
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Notes One attachment info", diag))
+                android.widget.Toast.makeText(context, "Attachment info copied", android.widget.Toast.LENGTH_SHORT).show()
+            }
             .padding(horizontal = 12.dp, vertical = 14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1680,7 +1762,11 @@ private fun AttachmentPlaceholder(span: NoteBodyEditor.AttrSpan) {
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-                val subtitle = span.attachmentType ?: "attachment"
+                val subtitle = when {
+                    loading -> "Loading…"
+                    diag != null -> "Couldn't load preview — tap to copy info"
+                    else -> span.attachmentType ?: "attachment"
+                }
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
@@ -1702,7 +1788,8 @@ private fun labelForAttachmentType(uti: String?): Pair<String, String> = when {
         uti.startsWith("public.jpeg", ignoreCase = true) ||
         uti.startsWith("public.heic", ignoreCase = true) -> "🖼" to "Image"
     uti.contains("sketch", ignoreCase = true) ||
-        uti.contains("drawing", ignoreCase = true) -> "✏️" to "Drawing"
+        uti.contains("drawing", ignoreCase = true) ||
+        uti.contains("paper", ignoreCase = true) -> "✏️" to "Drawing"
     uti.contains("map", ignoreCase = true) -> "🗺" to "Map"
     uti.startsWith("public.url", ignoreCase = true) ||
         uti.contains("link", ignoreCase = true) -> "🔗" to "Link preview"
@@ -1759,7 +1846,7 @@ private fun buildParagraphAnnotated(
         // already being rendered as an attachment card (the caller checks
         // that and skips this codepath); show a small marker so the position
         // isn't invisible.
-        val display = if (span?.isAttachment == true) sub.replace('￼', '⧉') else sub
+        val display = sub.replace('\uFFFC', '⧉')
         val style = inlineSpanStyle(span)
         if (span?.linkUrl != null) {
             val link = LinkAnnotation.Url(
@@ -2216,7 +2303,8 @@ private class FormattingVisualTransformation(
                 perChar.getOrNull(j) === perChar.getOrNull(i)
             ) j++
             val span = perChar.getOrNull(i)
-            val sub = raw.substring(i, j)
+            // Same-length swap keeps the offset mapping intact.
+            val sub = raw.substring(i, j).replace('\uFFFC', '⧉')
             val style = paragraphSpanStyle(span) merge inlineSpanStyle(span)
             if (style != null) {
                 builder.withStyle(style) { append(sub) }

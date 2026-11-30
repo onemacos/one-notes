@@ -328,8 +328,9 @@ private fun NoteRow(
     folderName: String?,
     onClick: () -> Unit,
 ) {
-    val title = note.title?.takeIf { it.isNotBlank() } ?: "New Note"
-    val snippet = note.snippet?.takeIf { it.isNotBlank() } ?: "No additional text"
+    // U+FFFC marks an attachment position; it renders as an "OBJ" box.
+    val title = note.title?.replace("\uFFFC", "")?.trim()?.takeIf { it.isNotBlank() } ?: "New Note"
+    val snippet = note.snippet?.replace("\uFFFC", "")?.trim()?.takeIf { it.isNotBlank() } ?: "No additional text"
     GroupedRow(index = index, count = count, onClick = onClick) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(

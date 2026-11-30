@@ -81,6 +81,28 @@ object AttachmentAssets {
         }
     }
 
+    /**
+     * Content-free summary of a record's fields for the "copy info" button:
+     * field name, CloudKit type, and the shape of each value (keys, sizes,
+     * list lengths). Never includes URLs, keys, or field contents.
+     */
+    fun describeFields(fields: Map<String, JsonElement>): String = fields.entries.joinToString(
+        prefix = "{", postfix = "}", separator = ", ",
+    ) { (name, el) ->
+        val obj = el as? JsonObject
+        val type = (obj?.get("type") as? JsonPrimitive)?.content ?: "?"
+        val shape = when (val v = obj?.get("value")) {
+            is JsonArray -> "list[${v.size}]" + (v.firstOrNull() as? JsonObject)?.let { first ->
+                first.keys.sorted().joinToString(",", "{", "}")
+            }.orEmpty()
+            is JsonObject -> v.keys.sorted().joinToString(",", "{", "}") +
+                ((v["size"] as? JsonPrimitive)?.longOrNull?.let { " size=$it" } ?: "")
+            is JsonPrimitive -> "len=${v.content.length}"
+            else -> "-"
+        }
+        "$name:$type $shape"
+    }
+
     private fun valuesOf(el: JsonElement): List<JsonElement> {
         val obj = el as? JsonObject ?: return emptyList()
         return when (val v = obj["value"]) {

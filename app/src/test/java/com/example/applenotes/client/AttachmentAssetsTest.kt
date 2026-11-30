@@ -59,4 +59,22 @@ class AttachmentAssetsTest {
         assertFalse(AttachmentAssets.wantsPicture("com.apple.notes.table"))
         assertFalse(AttachmentAssets.wantsPicture("public.url"))
     }
+
+    @Test
+    fun describeFieldsLeaksNoUrlsOrContent() {
+        val rec = fields(
+            """
+            {
+              "TitleEncrypted": {"type":"ENCRYPTED_STRING","value":"U2VjcmV0IHRpdGxl"},
+              "PreviewImages": {"type":"ASSETID_LIST","value":[{"downloadURL":"https://secret.example/x","size":5}]},
+              "Media": {"type":"REFERENCE","value":{"recordName":"MEDIA-1"}}
+            }
+            """,
+        )
+        val d = AttachmentAssets.describeFields(rec)
+        assertFalse(d.contains("secret.example"))
+        assertFalse(d.contains("U2VjcmV0"))
+        assertTrue(d.contains("PreviewImages:ASSETID_LIST list[1]{downloadURL,size}"))
+        assertTrue(d.contains("Media:REFERENCE {recordName}"))
+    }
 }
