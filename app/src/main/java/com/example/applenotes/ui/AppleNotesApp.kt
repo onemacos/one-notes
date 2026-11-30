@@ -756,7 +756,9 @@ private fun Modifier.clickableRow(onClick: () -> Unit): Modifier = clickable(onC
  * lists fresh and gives Mac a clean signal that the note actually changed.
  */
 internal fun computeTitleAndSnippet(body: String): Pair<String, String> {
-    val lines = body.split("\n")
+    // Attachment markers (U+FFFC) aren't text — a drawing-only line mustn't
+    // become an "OBJ" title.
+    val lines = body.split("\n").map { it.replace("\uFFFC", "") }
     val title = lines.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
     val titleIdx = lines.indexOfFirst { it.isNotBlank() }
     val rest = if (titleIdx >= 0) lines.drop(titleIdx + 1) else emptyList()
@@ -806,13 +808,28 @@ private fun NoteDetailScreen(
     // On save we re-assemble `titleDraft + "\n" + bodyDraft` (omitting the
     // separator if either piece is empty) so the underlying CloudKit body
     // shape stays identical to what Mac expects (first line == title).
+    // When the first line is (or contains) an attachment — e.g. a note that
+    // is just an Apple Pencil drawing — there is no text title. Show the
+    // whole note as content so the drawing renders, and keep the bytes we
+    // save identical (title "" + body == originalBody).
+    val titleIsAttachment = remember(originalBody) {
+        originalBody.substringBefore('\n').contains('\uFFFC')
+    }
     val initialTitle = remember(originalBody) {
         val firstNl = originalBody.indexOf('\n')
-        if (firstNl < 0) originalBody else originalBody.substring(0, firstNl)
+        when {
+            titleIsAttachment -> ""
+            firstNl < 0 -> originalBody
+            else -> originalBody.substring(0, firstNl)
+        }
     }
     val initialBody = remember(originalBody) {
         val firstNl = originalBody.indexOf('\n')
-        if (firstNl < 0) "" else originalBody.substring(firstNl + 1)
+        when {
+            titleIsAttachment -> originalBody
+            firstNl < 0 -> ""
+            else -> originalBody.substring(firstNl + 1)
+        }
     }
     var titleDraft by remember(record.recordName, record.recordChangeTag) {
         mutableStateOf(initialTitle)
@@ -851,7 +868,8 @@ private fun NoteDetailScreen(
     // the editor — no extra tap needed. Tapping the formatted view drops
     // into the editor; we don't auto-toggle back, to avoid losing edits.
     val bodyAttrSpansInit = remember(originalBody, attrSpans) {
-        val skip = if (originalBody.contains('\n')) initialTitle.length + 1
+        val skip = if (titleIsAttachment) 0
+                   else if (originalBody.contains('\n')) initialTitle.length + 1
                    else initialTitle.length
         attrSpansAfter(attrSpans, skip)
     }
@@ -890,7 +908,8 @@ private fun NoteDetailScreen(
 
     // Live body-only spans for formatted view (mirrors any draft mutation).
     val bodyAttrSpans = remember(titleDraft, fullBodyForSave, spansDraft) {
-        val skip = if (fullBodyForSave.contains('\n')) titleDraft.length + 1
+        val skip = if (titleIsAttachment) 0
+                   else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
                    else titleDraft.length
         attrSpansAfter(spansDraft, skip)
     }
@@ -1089,6 +1108,8 @@ private fun NoteDetailScreen(
                     Spacer(Modifier.height(12.dp))
                 }
                 // Title = first line of the note, rendered in Apple's Title style.
+                // Skipped when the first line is an attachment (drawing-only notes).
+                if (!titleIsAttachment) {
                 BasicTextField(
                     value = titleDraft,
                     onValueChange = { v ->
@@ -1134,6 +1155,7 @@ private fun NoteDetailScreen(
                         .focusRequester(titleFocus)
                         .onFocusChanged { titleFocused = it.isFocused },
                 )
+                }
                 Spacer(Modifier.height(6.dp))
                 // Body display: formatted view by default for notes that carry
                 // paragraph styling (headings, lists, checkboxes), plain editor
@@ -1150,7 +1172,8 @@ private fun NoteDetailScreen(
                             focusBodyWhenReady = true
                         },
                         onToggleCheckbox = { bodyParaStart ->
-                            val skip = if (fullBodyForSave.contains('\n')) titleDraft.length + 1
+                            val skip = if (titleIsAttachment) 0
+                                else if (fullBodyForSave.contains('\n')) titleDraft.length + 1
                                 else titleDraft.length
                             val fullPos = bodyParaStart + skip
                             spansDraft = NoteBodyEditor.toggleCheckbox(
