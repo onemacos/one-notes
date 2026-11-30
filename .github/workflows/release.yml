@@ -80,6 +80,9 @@ jobs:
           tag_name: ${{ steps.tag.outputs.name }}
           name: Notes One ${{ steps.tag.outputs.name }}
           prerelease: ${{ contains(steps.tag.outputs.name, 'beta') || contains(steps.tag.outputs.name, 'alpha') }}
+          # Created as a draft: visible only to repo maintainers until
+          # someone clicks "Publish release" on GitHub.
+          draft: true
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: out/notes-one-${{ steps.tag.outputs.name }}.apk
