@@ -56,7 +56,7 @@ class AppleNotesSession(
             ?: throw IllegalStateException("No icloud.com cookies in WebView jar.")
 
         if ("X-APPLE-WEBAUTH-TOKEN" !in cookieMap) {
-            throw IllegalStateException(
+            throw SessionExpiredException(
                 "X-APPLE-WEBAUTH-TOKEN cookie missing — user hasn't finished " +
                     "logging in to iCloud. Cookies seen: ${cookieMap.keys}"
             )
@@ -80,8 +80,13 @@ class AppleNotesSession(
             setBody("null")
         }
 
+        // /validate is what refreshes the web session: keep its rotated cookies.
+        cookieReader.absorb(response)
         val raw = response.body<String>()
         Log.i(TAG, "validate response: HTTP ${response.status.value}, body[0..400]=${raw.take(400)}")
+        if (response.status.value in setOf(401, 403, 421)) {
+            throw SessionExpiredException("iCloud session expired (HTTP ${response.status.value}).")
+        }
         val parsed = LENIENT_JSON.decodeFromString(AccountLoginResponse.serializer(), raw)
 
         val dsid = parsed.dsInfo?.dsid

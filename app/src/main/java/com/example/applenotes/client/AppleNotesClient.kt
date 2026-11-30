@@ -1,7 +1,10 @@
 package com.example.applenotes.client
 
 import android.util.Log
+import com.example.applenotes.auth.AppleNotesSession
+import com.example.applenotes.auth.CookieReader
 import com.example.applenotes.auth.ICloudSession
+import com.example.applenotes.auth.SessionExpiredException
 import com.example.applenotes.auth.LENIENT_JSON
 import com.example.applenotes.auth.USER_AGENT
 import com.example.applenotes.proto.NoteBodyEditor
@@ -74,8 +77,12 @@ data class NoteRecord(
  */
 class AppleNotesClient(
     private val httpClient: HttpClient,
-    private val session: ICloudSession,
+    initialSession: ICloudSession,
 ) {
+    /** May be replaced by [revalidate] if iCloud rotates the session mid-use. */
+    private var session: ICloudSession = initialSession
+    private val cookies = CookieReader()
+
     suspend fun fetchRecents(limit: Int = 50): List<NoteSummary> {
         // CloudKit's "recents" SearchIndex paginates aggressively (returns ~13
         // records per page even when we ask for more). It hands back a
@@ -317,14 +324,17 @@ class AppleNotesClient(
      * URL with the session's auth so we just GET it with our cookie jar.
      */
     suspend fun fetchAssetBytes(downloadUrl: String): ByteArray? = runCatching {
-        val response: HttpResponse = httpClient.get(downloadUrl) {
+        // CloudKit hands back URLs with a `${f}` filename placeholder; the
+        // download 404s unless it's filled in.
+        val url = AttachmentAssets.resolveUrl(downloadUrl)
+        val response: HttpResponse = httpClient.get(url) {
             headers {
                 append(HttpHeaders.UserAgent, USER_AGENT)
-                append(HttpHeaders.Cookie, session.cookieHeader)
+                cookies.cookieHeader()?.let { append(HttpHeaders.Cookie, it) }
             }
         }
         if (response.status.value !in 200..299) {
-            Log.w(TAG, "fetchAssetBytes HTTP ${response.status.value} for $downloadUrl")
+            Log.w(TAG, "fetchAssetBytes HTTP ${response.status.value} for ${url.take(120)}")
             return@runCatching null
         }
         response.body<ByteArray>()
@@ -656,7 +666,34 @@ class AppleNotesClient(
         }
     }
 
+    /**
+     * POST to CloudKit. On 401/421 (stale web session) re-run /validate —
+     * which rotates the auth cookies into the jar — and retry once. If iCloud
+     * rejects the session outright, throw [SessionExpiredException] so the UI
+     * can send the user to sign in instead of showing a raw error.
+     */
     private suspend fun postJson(relPath: String, payload: JsonObject): Pair<Int, String> {
+        val first = postJsonOnce(relPath, payload)
+        if (first.first !in AUTH_FAILURE_CODES) return first
+        Log.w(TAG, "CloudKit $relPath HTTP ${first.first} — revalidating session")
+        revalidate()
+        val second = postJsonOnce(relPath, payload)
+        if (second.first in AUTH_FAILURE_CODES) {
+            throw SessionExpiredException("iCloud session expired (HTTP ${second.first}).")
+        }
+        return second
+    }
+
+    private suspend fun revalidate() {
+        val fresh = AppleNotesSession(httpClient, cookies).bootstrap().getOrElse { e ->
+            if (e is SessionExpiredException) throw e
+            throw SessionExpiredException("Couldn't refresh the iCloud session: ${e.message}")
+        }
+        session = fresh
+        Log.i(TAG, "session revalidated; ckdatabasews=${fresh.ckdatabasewsUrl}")
+    }
+
+    private suspend fun postJsonOnce(relPath: String, payload: JsonObject): Pair<Int, String> {
         val url = buildString {
             append(session.ckdatabasewsUrl)
             append("/database/1/com.apple.notes/production/private")
@@ -670,7 +707,7 @@ class AppleNotesClient(
         }
         val response = httpClient.post(url) {
             headers {
-                append(HttpHeaders.Cookie, session.cookieHeader)
+                cookies.cookieHeader()?.let { append(HttpHeaders.Cookie, it) }
                 append(HttpHeaders.Origin, "https://www.icloud.com")
                 append(HttpHeaders.Referrer, "https://www.icloud.com/")
                 append(HttpHeaders.UserAgent, USER_AGENT)
@@ -678,7 +715,12 @@ class AppleNotesClient(
             contentType(ContentType.Application.Json)
             setBody(LENIENT_JSON.encodeToString(JsonObject.serializer(), payload))
         }
+        cookies.absorb(response)
         return response.status.value to response.body<String>()
+    }
+
+    private companion object {
+        val AUTH_FAILURE_CODES = setOf(401, 421)
     }
 }
 

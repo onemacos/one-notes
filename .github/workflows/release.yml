@@ -43,13 +43,13 @@ jobs:
         run: |
           mkdir -p out
           cp app/build/outputs/apk/release/app-release.apk \
-             out/notes-of-fruit-${{ steps.tag.outputs.name }}.apk
+             out/notes-one-${{ steps.tag.outputs.name }}.apk
 
       - name: Upload as workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: notes-of-fruit-${{ steps.tag.outputs.name }}
-          path: out/notes-of-fruit-${{ steps.tag.outputs.name }}.apk
+          name: notes-one-${{ steps.tag.outputs.name }}
+          path: out/notes-one-${{ steps.tag.outputs.name }}.apk
           if-no-files-found: error
 
       - name: Create / update GitHub release
@@ -59,17 +59,17 @@ jobs:
           name: ${{ steps.tag.outputs.name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: out/notes-of-fruit-${{ steps.tag.outputs.name }}.apk
+          files: out/notes-one-${{ steps.tag.outputs.name }}.apk
           body: |
             ## ⚠️ Alpha — install at your own risk
 
-            Notes of Fruit is an unofficial, reverse-engineered Android client
+            Notes One is an unofficial, reverse-engineered Android client
             for iCloud Notes. It might corrupt, duplicate, or delete notes in
             your iCloud account; drop formatting in subtle ways when round-
             tripping through Mac; or stop working at any time if Apple changes
             their API. See the [README](https://github.com/${{ github.repository }}#%EF%B8%8F-use-at-your-own-risk).
 
-            **Install:** download `notes-of-fruit-${{ steps.tag.outputs.name }}.apk`
+            **Install:** download `notes-one-${{ steps.tag.outputs.name }}.apk`
             below, transfer to your Android device, and install (you may need
             to enable "Install unknown apps" for your file manager / browser).
             Min Android version: 8.0 (API 26).

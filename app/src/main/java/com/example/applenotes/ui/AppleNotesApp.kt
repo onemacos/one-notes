@@ -137,11 +137,13 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextAlign
 import com.example.applenotes.auth.AppleNotesSession
+import com.example.applenotes.auth.SessionExpiredException
 import com.example.applenotes.auth.CookieReader
 import com.example.applenotes.auth.DeviceIdentity
 import com.example.applenotes.auth.ICloudSession
 import com.example.applenotes.auth.USER_AGENT
 import com.example.applenotes.client.AppleNotesClient
+import com.example.applenotes.client.AttachmentAssets
 import com.example.applenotes.client.FolderSummary
 import com.example.applenotes.client.NoteRecord
 import com.example.applenotes.client.NoteSummary
@@ -151,6 +153,7 @@ import com.example.applenotes.proto.NoteConflictException
 import com.example.applenotes.proto.TextMerge
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private const val TAG = "AppleNotesUi"
@@ -251,8 +254,23 @@ fun AppleNotesApp() {
         Log.i(TAG, "device replica uuid=${DeviceIdentity.hexEncode(uuid)}")
     }
 
-    suspend fun bootstrap(): ScreenState = try {
-        val session = AppleNotesSession(httpClient, cookieReader).bootstrap().getOrThrow()
+    // Run /validate, retrying briefly: right after sign-in iCloud can still be
+    // finishing its cookie handshake, and a single early failure used to
+    // dump the user on an error screen ("kicked out after login").
+    suspend fun validateWithRetry(attempts: Int): ICloudSession {
+        var last: Throwable? = null
+        repeat(attempts) { i ->
+            val r = AppleNotesSession(httpClient, cookieReader).bootstrap()
+            r.onSuccess { return it }
+            last = r.exceptionOrNull()
+            Log.w(TAG, "validate attempt ${i + 1}/$attempts failed: ${last?.message}")
+            if (i < attempts - 1) delay(1500L * (i + 1))
+        }
+        throw last ?: IllegalStateException("validate failed")
+    }
+
+    suspend fun bootstrap(attempts: Int = 2): ScreenState = try {
+        val session = validateWithRetry(attempts)
         val client = AppleNotesClient(httpClient, session)
         val notes = client.fetchRecents(limit = 1000)
             .filter { !it.deleted }
@@ -270,6 +288,12 @@ fun AppleNotesApp() {
             }
         }
         ScreenState.NotesList(session, notes, folders)
+    } catch (e: SessionExpiredException) {
+        Log.w(TAG, "session expired at bootstrap — back to sign-in", e)
+        // Drop the dead cookies, or the login WebView would instantly
+        // "detect" the stale token and loop.
+        cookieReader.clearAuthCookies()
+        ScreenState.Login
     } catch (e: Throwable) {
         Log.e(TAG, "bootstrap failed", e)
         ScreenState.Error(e.message ?: e.toString())
@@ -282,8 +306,7 @@ fun AppleNotesApp() {
 
     LaunchedEffect(Unit) {
         // On launch, check for existing session cookies and try to restore.
-        val cookies = cookieReader.cookieMap()
-        state = if ("X-APPLE-WEBAUTH-TOKEN" in cookies) {
+        state = if (cookieReader.hasAuthToken()) {
             ScreenState.Loading("Restoring session…").also {
                 scope.launch { state = bootstrap() }
             }
@@ -298,7 +321,11 @@ fun AppleNotesApp() {
             onCookiesArrived = {
                 scope.launch {
                     state = ScreenState.Loading("Signing in…")
-                    state = bootstrap()
+                    // Let icloud.com finish setting the rest of its session
+                    // cookies before we leave the WebView.
+                    delay(1200)
+                    cookieReader.flush()
+                    state = bootstrap(attempts = 4)
                 }
             },
         )
@@ -389,6 +416,9 @@ fun AppleNotesApp() {
                     if (current is ScreenState.NotesList) {
                         state = current.copy(notes = notes, folders = folders)
                     }
+                } catch (e: SessionExpiredException) {
+                    cookieReader.clearAuthCookies()
+                    state = ScreenState.Login
                 } catch (e: Throwable) {
                     Log.e(TAG, "refresh failed", e)
                     state = ScreenState.Error(e.message ?: e.toString())
@@ -424,6 +454,9 @@ fun AppleNotesApp() {
                         state = try {
                             val rec = AppleNotesClient(httpClient, s.session).lookupNote(note.recordName)
                             ScreenState.Detail(s.session, rec, s.notes, s.folders, s.selectedFolder)
+                        } catch (e: SessionExpiredException) {
+                            cookieReader.clearAuthCookies()
+                            ScreenState.Login
                         } catch (e: Throwable) {
                             ScreenState.Error(e.message ?: e.toString())
                         }
@@ -613,6 +646,8 @@ fun AppleNotesApp() {
                         // why. Done / back retries the save.
                         val msg = when (e) {
                             is NoteConflictException -> e.message ?: "Edited on another device."
+                            is SessionExpiredException ->
+                                "Your iCloud sign-in expired, so this wasn't saved. Copy your text, then sign out and back in."
                             is java.io.IOException -> "No connection — not saved yet. Tap Done to try again."
                             else -> "Couldn't save: ${e.message ?: e.toString()}".take(200)
                         }
@@ -659,7 +694,7 @@ fun AppleNotesApp() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> Unit) {
-    Scaffold(topBar = { TopAppBar(title = { Text("Notes of Fruit") }) }) { padding ->
+    Scaffold(topBar = { TopAppBar(title = { Text("Notes One") }) }) { padding ->
         Column(
             modifier = Modifier.fillMaxSize().padding(padding).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -822,8 +857,11 @@ private fun NoteDetailScreen(
     }
     val hasRichFormatting = remember(bodyAttrSpansInit) {
         bodyAttrSpansInit.any {
-            it.style != NoteBodyEditor.ParagraphStyle.BODY &&
-                it.style != NoteBodyEditor.ParagraphStyle.TITLE
+            // Attachments (photos, drawings, tables…) only render in the
+            // formatted view, so notes containing them must open there.
+            it.isAttachment ||
+                (it.style != NoteBodyEditor.ParagraphStyle.BODY &&
+                    it.style != NoteBodyEditor.ParagraphStyle.TITLE)
         }
     }
     var viewMode by remember(record.recordName, record.recordChangeTag) {
@@ -1206,7 +1244,7 @@ private fun NoteDetailScreen(
 /** Holds decoded payload for an attachment record (table grid, image bytes, etc). */
 sealed class AttachmentContent {
     data class Table(val grid: com.example.applenotes.proto.MergeableDataDecoder.TableGrid) : AttachmentContent()
-    data class Image(val bytes: ByteArray, val mimeHint: String?) : AttachmentContent()
+    data class Image(val bytes: ByteArray, val mimeHint: String?, val isDrawing: Boolean = false) : AttachmentContent()
     data class Generic(val title: String?, val mime: String?) : AttachmentContent()
 }
 
@@ -1228,50 +1266,48 @@ private suspend fun decodeAttachment(
         val grid = com.example.applenotes.proto.MergeableDataDecoder.decodeTableBase64(mergB64)
         if (grid != null) return AttachmentContent.Table(grid)
     }
-    // Image attachment — fetch the Media CKAsset.
-    val isImage = uti?.let {
-        it.startsWith("public.png", ignoreCase = true) ||
-            it.startsWith("public.jpeg", ignoreCase = true) ||
-            it.startsWith("public.heic", ignoreCase = true) ||
-            it.startsWith("public.image", ignoreCase = true) ||
-            it.contains("gallery", ignoreCase = true)
-    } == true
-    if (isImage) {
-        // The Attachment record's "Media" is a CKReference to a Media record
-        // which actually carries the binary as a CKAsset. Follow the reference.
-        val mediaField = rec.rawFields["Media"]
-        val mediaRefName = mediaField?.let {
-            com.example.applenotes.client.extractReferenceRecordName(it)
+    // Pictures: photos, Apple Pencil drawings, scans, PDFs… Gather every
+    // downloadable asset on the attachment record and on the records it
+    // points at (Media, preview images, fallback image), rank them, and keep
+    // the first one that actually decodes as a bitmap.
+    if (AttachmentAssets.wantsPicture(uti)) {
+        android.util.Log.i(
+            "AppleNotesUI",
+            "attachment ${rec.recordName} uti=$uti fields=${rec.rawFields.keys}",
+        )
+        data class Cand(val url: String, val score: Int, val size: Long)
+        val cands = mutableListOf<Cand>()
+        for (asset in AttachmentAssets.assets(rec.rawFields)) {
+            cands += Cand(asset.url, AttachmentAssets.score(asset.field, uti), asset.size ?: 0L)
         }
-        android.util.Log.i("AppleNotesUI", "Image attachment ${rec.recordName}: mediaRef=$mediaRefName uti=$uti")
-        if (mediaRefName != null) {
-            val mediaRec = fetchRecord(mediaRefName)
-            // Media record's asset typically lives in field "MediaEncrypted" or "Media".
-            val candidateFields = listOf("MediaEncrypted", "Media", "Asset", "MediaURL")
-            for (fname in candidateFields) {
-                val candidate = mediaRec?.rawFields?.get(fname) ?: continue
-                val downloadUrl = com.example.applenotes.client.extractAssetDownloadUrl(candidate)
-                if (downloadUrl != null) {
-                    val bytes = fetchAssetBytes(downloadUrl)
-                    if (bytes != null) return AttachmentContent.Image(bytes, uti)
-                }
+        val refs = AttachmentAssets.references(rec.rawFields)
+            .filter { AttachmentAssets.isPictureRef(it.field) }
+            .distinctBy { it.recordName }
+            .take(6)
+        for (ref in refs) {
+            val linked = runCatching { fetchRecord(ref.recordName) }.getOrNull() ?: continue
+            android.util.Log.i(
+                "AppleNotesUI",
+                "  ${ref.field} → ${linked.recordType}:${ref.recordName} fields=${linked.rawFields.keys}",
+            )
+            for (asset in AttachmentAssets.assets(linked.rawFields)) {
+                cands += Cand(
+                    asset.url,
+                    AttachmentAssets.score(asset.field, uti, viaRefField = ref.field),
+                    asset.size ?: 0L,
+                )
             }
         }
-        // Direct asset URL on this record (rare, but check).
-        val direct = mediaField?.let { com.example.applenotes.client.extractAssetDownloadUrl(it) }
-        if (direct != null) {
-            val bytes = fetchAssetBytes(direct)
-            if (bytes != null) return AttachmentContent.Image(bytes, uti)
-        }
-        // Fall back to the first preview if Media isn't downloadable.
-        val previews = rec.rawFields["PreviewImages"] as? kotlinx.serialization.json.JsonObject
-        val firstPreviewUrl = previews?.get("value")?.let {
-            (it as? kotlinx.serialization.json.JsonArray)?.firstOrNull()
-                ?.let { ele -> com.example.applenotes.client.extractAssetDownloadUrl(ele) }
-        }
-        if (firstPreviewUrl != null) {
-            val bytes = fetchAssetBytes(firstPreviewUrl)
-            if (bytes != null) return AttachmentContent.Image(bytes, uti)
+        val ordered = cands
+            .distinctBy { it.url }
+            .sortedWith(compareByDescending<Cand> { it.score }.thenByDescending { it.size })
+            .take(5)
+        for (c in ordered) {
+            val bytes = fetchAssetBytes(c.url) ?: continue
+            if (isDecodableImage(bytes)) {
+                return AttachmentContent.Image(bytes, uti, isDrawing = AttachmentAssets.isDrawing(uti))
+            }
+            android.util.Log.i("AppleNotesUI", "  candidate (score ${c.score}, ${bytes.size}B) isn't a bitmap; trying next")
         }
     }
     return AttachmentContent.Generic(title, uti)
@@ -1298,7 +1334,7 @@ private fun AlphaWarningDialog(onAcknowledge: () -> Unit) {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Notes of Fruit is an unofficial, reverse-engineered, alpha-quality " +
+                    "Notes One is an unofficial, reverse-engineered, alpha-quality " +
                         "Android client for iCloud Notes. It is not affiliated with Apple.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -1590,21 +1626,23 @@ private fun Modifier.androidxBorder(
 
 @Composable
 private fun ImageView(content: AttachmentContent.Image) {
-    val bitmap = remember(content.bytes) {
-        runCatching {
-            android.graphics.BitmapFactory.decodeByteArray(content.bytes, 0, content.bytes.size)
-        }.getOrNull()
-    }
+    val bitmap = remember(content.bytes) { decodeScaledBitmap(content.bytes, maxSide = 2048) }
     if (bitmap != null) {
+        val shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp)
         androidx.compose.foundation.Image(
             bitmap = bitmap.asImageBitmap(),
-            contentDescription = "Image attachment",
+            contentDescription = if (content.isDrawing) "Drawing" else "Image attachment",
+            contentScale = androidx.compose.ui.layout.ContentScale.FillWidth,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(vertical = 6.dp)
+                .clip(shape)
+                // Pencil drawings are dark ink on transparency — give them a
+                // paper-white canvas so they stay visible in dark mode.
                 .background(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                    color = if (content.isDrawing) androidx.compose.ui.graphics.Color.White
+                        else MaterialTheme.colorScheme.surfaceVariant,
+                    shape = shape,
                 ),
         )
     } else {
@@ -2324,3 +2362,20 @@ private fun attrSpansAfter(
     }
     return out
 }
+
+/** True if [bytes] is something BitmapFactory can decode (PNG/JPEG/HEIC/WebP…). */
+private fun isDecodableImage(bytes: ByteArray): Boolean {
+    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    runCatching { android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o) }
+    return o.outWidth > 0 && o.outHeight > 0
+}
+
+/** Decode with power-of-two downsampling so big photos don't blow the heap. */
+private fun decodeScaledBitmap(bytes: ByteArray, maxSide: Int): android.graphics.Bitmap? = runCatching {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+}.getOrNull()
