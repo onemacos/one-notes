@@ -123,6 +123,15 @@ class SyncEngineTest {
         assertWellFormed(b64, "Café ☕️\nnaïve 👩‍💻 text — edited")
     }
 
+    @Test
+    fun cjkNoteIsEditable() {
+        val text = "购物清单\n牛奶、鸡蛋、面包\n日本語のメモ\n한국어 메모"
+        var b64 = NoteCreator.buildEmptyNoteB64(otherUuid, text)
+        assertEquals(NoteProtoKind.NOTE_STORE_PROTO, NoteBodyEditor.probeBase64(b64))
+        b64 = NoteAppender.setBodyBase64(b64, uuid, text.replace("面包", "面包和咖啡"), now)
+        assertWellFormed(b64, text.replace("面包", "面包和咖啡"))
+    }
+
     // ---- Soft line breaks (U+2028 / U+2029) -------------------------------------
 
     @Test

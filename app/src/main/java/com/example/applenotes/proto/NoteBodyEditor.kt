@@ -223,7 +223,11 @@ object NoteBodyEditor {
             if (len == 1) {
                 if (b == 0x09 || b == 0x0A || b == 0x0D || (b in 0x20..0x7E)) printable++
             } else {
-                printable++
+                // Count every byte of a valid multi-byte sequence. Counting it
+                // once (per char) against a per-byte total made emoji- or
+                // CJK-heavy notes fall under the 80% bar and get misread as
+                // MergableData — i.e. read-only and unsavable.
+                printable += len
             }
             i += len
         }
