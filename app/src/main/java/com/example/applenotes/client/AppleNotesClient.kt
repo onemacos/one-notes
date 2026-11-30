@@ -465,6 +465,11 @@ class AppleNotesClient(
         // Without it, Mac's local cache can diverge from iCloud (we observed
         // duplication after Android append on multi-substring typed notes).
         replicaVersionPassThroughB64: String? = null,
+        // Called on CONFLICT with the freshly fetched record. Must return
+        // body bytes re-derived from the FRESH base (keeping the other
+        // device's edit), or throw NoteConflictException if the edits can't
+        // be merged. When null we fall back to the old tag-only retry.
+        rebase: (suspend (fresh: NoteRecord) -> String)? = null,
     ): NoteRecord {
         // Try once with the caller's tag; on CONFLICT (oplock — Mac's
         // notesync silently bumped the tag after merging the previous
@@ -482,6 +487,7 @@ class AppleNotesClient(
         var attempt = 0
         var tag = recordChangeTag
         var replicaB64 = replicaVersionPassThroughB64
+        var bodyB64 = newTextDataEncryptedB64
         while (true) {
             attempt++
             val payload: JsonObject = buildJsonObject {
@@ -496,7 +502,7 @@ class AppleNotesClient(
                             put("fields", buildJsonObject {
                                 put("TextDataEncrypted", buildJsonObject {
                                     put("type", "ENCRYPTED_BYTES")
-                                    put("value", newTextDataEncryptedB64)
+                                    put("value", bodyB64)
                                 })
                                 if (newTitle != null) {
                                     put("TitleEncrypted", buildJsonObject {
@@ -523,11 +529,11 @@ class AppleNotesClient(
             }
             Log.i(
                 TAG,
-                "modifyNoteBody[a$attempt]: rec=$recordName tag=$tag b64.len=${newTextDataEncryptedB64.length} " +
+                "modifyNoteBody[a$attempt]: rec=$recordName tag=$tag b64.len=${bodyB64.length} " +
                     "title=${newTitle?.let { "'${it.take(40)}'" } ?: "<unchanged>"} " +
                     "snippet=${newSnippet?.let { "'${it.take(40)}'" } ?: "<unchanged>"}",
             )
-            Log.i(TAG, "modifyNoteBody SENT proto: ${NoteBodyEditor.summarizeBase64(newTextDataEncryptedB64)}")
+            Log.i(TAG, "modifyNoteBody SENT proto: ${NoteBodyEditor.summarizeBase64(bodyB64)}")
             val t0 = System.currentTimeMillis()
             val (status, raw) = postJson("/records/modify", payload)
             val elapsed = System.currentTimeMillis() - t0
@@ -550,6 +556,11 @@ class AppleNotesClient(
                         ?: error("modifyNoteBody refetch returned no recordChangeTag for $recordName")
                     tag = newTag
                     replicaB64 = fresh.stringField("ReplicaIDToNotesVersionDataEncrypted") ?: replicaB64
+                    if (rebase != null) {
+                        // Re-derive our bytes against the fresh body so a
+                        // concurrent Mac/iPhone edit isn't overwritten.
+                        bodyB64 = rebase(fresh)
+                    }
                     Log.i(TAG, "modifyNoteBody retry with fresh tag=$tag")
                     continue
                 }
@@ -557,7 +568,7 @@ class AppleNotesClient(
                 error("modifyNoteBody per-record error: $serverErr reason=${rec.reason ?: "?"}")
             }
             // Success — fall through to record handling below.
-            return finishModifyNoteBody(recordName, rec, newTextDataEncryptedB64)
+            return finishModifyNoteBody(recordName, rec, bodyB64)
         }
     }
 

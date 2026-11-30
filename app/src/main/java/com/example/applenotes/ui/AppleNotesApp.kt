@@ -147,6 +147,8 @@ import com.example.applenotes.client.NoteRecord
 import com.example.applenotes.client.NoteSummary
 import com.example.applenotes.proto.NoteAppender
 import com.example.applenotes.proto.NoteBodyEditor
+import com.example.applenotes.proto.NoteConflictException
+import com.example.applenotes.proto.TextMerge
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import kotlinx.coroutines.launch
@@ -544,6 +546,25 @@ fun AppleNotesApp() {
                                 newTitle = newTitle.takeIf { it != oldTitle },
                                 newSnippet = newSnippet.takeIf { it != oldSnippet },
                                 replicaVersionPassThroughB64 = s.record.stringField("ReplicaIDToNotesVersionDataEncrypted"),
+                                rebase = { fresh ->
+                                    // CONFLICT: the note changed elsewhere since we
+                                    // loaded it. Three-way merge our edit onto the
+                                    // fresh text instead of overwriting it.
+                                    val freshB64 = fresh.stringField("TextDataEncrypted")
+                                        ?: throw NoteConflictException("Note has no body on iCloud.")
+                                    val freshBody = NoteBodyEditor.readVisibleTextFromBase64(freshB64)
+                                        ?: throw NoteConflictException("Couldn't read the newer version from iCloud.")
+                                    val merged = TextMerge.merge3(originalBody, newBody, freshBody)
+                                        ?: throw NoteConflictException(
+                                            "This note was edited on another device at the same spot. " +
+                                                "Your text is still here — copy it, go back, and reopen the note.",
+                                        )
+                                    Log.i(TAG, "save conflict: merged (base=${originalBody.length} mine=${newBody.length} theirs=${freshBody.length} -> ${merged.length})")
+                                    // Spans were computed against the old base; only
+                                    // keep them when the text is exactly ours.
+                                    val spans = if (merged == newBody && freshBody == originalBody) newSpans else null
+                                    NoteAppender.setBodyBase64(freshB64, uuid, merged, now, spans)
+                                },
                             )
                             // Patch the cached list summary for this note so when
                             // the user navigates back they see the updated
@@ -587,7 +608,20 @@ fun AppleNotesApp() {
                         lastSavedAtMs = System.currentTimeMillis()
                     } catch (e: Throwable) {
                         Log.e(TAG, "save failed", e)
-                        state = ScreenState.Error(e.message ?: e.toString())
+                        // Never throw away what the user typed: stay in (or
+                        // return to) the editor with the draft intact and say
+                        // why. Done / back retries the save.
+                        val msg = when (e) {
+                            is NoteConflictException -> e.message ?: "Edited on another device."
+                            is java.io.IOException -> "No connection — not saved yet. Tap Done to try again."
+                            else -> "Couldn't save: ${e.message ?: e.toString()}".take(200)
+                        }
+                        lastSavedHint = msg
+                        val current = state
+                        if (current is ScreenState.NotesList && alsoExit) {
+                            // Exit raced ahead of the failure — reopen the note.
+                            state = s
+                        }
                     } finally {
                         saving = false
                     }
@@ -713,8 +747,13 @@ private fun NoteDetailScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val shareContext = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+    // Set when the last save attempt failed; cleared by a successful save.
+    var saveFailed by remember(record.recordName) { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(lastSavedAtMs) { saveFailed = false }
     LaunchedEffect(savedHint) {
         if (savedHint != null) {
+            saveFailed = true
             snackbarHostState.showSnackbar(savedHint)
             onHintShown()
         }
@@ -859,7 +898,11 @@ private fun NoteDetailScreen(
     }
 
     val onBackOrSave: () -> Unit = {
-        if (isModified && !saving) {
+        if (isModified && saveFailed && !saving) {
+            // Saving already failed (offline / conflict). Don't trap the user
+            // in a retry loop — ask before leaving.
+            showDiscardDialog = true
+        } else if (isModified && !saving) {
             // Save and navigate atomically. Parent handles the navigation in
             // the save's success callback (sees alsoExit=true).
             onSave(fullBodyForSave, isPureAppend, true, spansDraft)
@@ -999,6 +1042,17 @@ private fun NoteDetailScreen(
                         // Return in the title moves into the body, like iOS.
                         if (v.contains('\n')) {
                             titleDraft = v.substringBefore('\n')
+                            val rest = v.substringAfter('\n')
+                            if (rest.isNotEmpty()) {
+                                // Keep everything after the break (paste or
+                                // Return mid-title) as the start of the body.
+                                val old = bodyDraft.text
+                                val merged = if (old.isEmpty()) rest else "$rest\n$old"
+                                bodyDraft = androidx.compose.ui.text.input.TextFieldValue(
+                                    merged,
+                                    selection = androidx.compose.ui.text.TextRange(0),
+                                )
+                            }
                             if (viewMode) viewMode = false
                             focusBodyWhenReady = true
                         } else {
@@ -1102,6 +1156,25 @@ private fun NoteDetailScreen(
                 )
             }
         }
+    }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text("Changes not saved") },
+            text = { Text("This note couldn't be saved to iCloud. Leave anyway and lose your changes?") },
+            confirmButton = {
+                TextButton(onClick = { showDiscardDialog = false; onBack() }) {
+                    Text("Discard", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showDiscardDialog = false
+                    onSave(fullBodyForSave, isPureAppend, true, spansDraft)
+                }) { Text("Try Again") }
+            },
+        )
     }
 
     if (showDeleteDialog) {
