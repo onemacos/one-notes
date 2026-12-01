@@ -34,6 +34,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLog
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.printToString
 
 /**
  * Drives the real app UI (Robolectric + Compose test) against [FakeICloud].
@@ -86,7 +89,11 @@ class AppEndToEndTest {
             if (runCatching(cond).getOrDefault(false)) return
             Thread.sleep(25)
         }
-        throw AssertionError("Timed out waiting for: $what")
+        val tree = runCatching { rule.onRoot(useUnmergedTree = true).printToString(maxDepth = 30) }.getOrElse { "<no tree: $it>" }
+        throw AssertionError(
+            "Timed out waiting for: $what\n--- requests ---\n${fake.requestLog.joinToString("\n")}" +
+                "\n--- screen ---\n${tree.take(4000)}\n--- log ---\n${ShadowLog.getLogs().takeLast(40).joinToString("\n") { it.tag + ": " + it.msg + (it.throwable?.let { t -> " !! " + t } ?: "") }}",
+        )
     }
 
     private fun shown(text: String, substring: Boolean = true) =
