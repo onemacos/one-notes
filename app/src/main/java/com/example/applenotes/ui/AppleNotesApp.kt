@@ -157,6 +157,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 private const val TAG = "AppleNotesUi"
 private const val ICLOUD_NOTES_URL = "https://www.icloud.com/notes"
@@ -204,6 +205,12 @@ private sealed interface ScreenState {
          * recordName = "", empty fields).
          */
         val pendingFolderRef: kotlinx.serialization.json.JsonElement? = null,
+        /**
+         * Stable identity of the open editor. Survives saves (new
+         * recordChangeTag) and draft → created (new recordName), so the
+         * editor's in-progress text is never re-initialised under the user.
+         */
+        val editorKey: String = record.recordName,
     ) : ScreenState
 }
 
@@ -211,6 +218,7 @@ private sealed interface ScreenState {
 @Composable
 fun AppleNotesApp() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val cookieReader = remember { CookieReader() }
     val httpClient = remember {
         HttpClient(OkHttp) {
@@ -221,12 +229,18 @@ fun AppleNotesApp() {
     var state by remember { mutableStateOf<ScreenState>(ScreenState.Splash) }
     var saving by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
+    var quietRefreshing by remember { mutableStateOf(false) }
     var ourReplicaUuid by remember { mutableStateOf<ByteArray?>(null) }
     var lastSavedHint by remember { mutableStateOf<String?>(null) }
     var lastSavedAtMs by remember { mutableStateOf<Long?>(null) }
     // Attachment records to delete from iCloud once the note text without
     // their anchors has saved successfully.
     val pendingAttachmentDeletes = remember { mutableListOf<String>() }
+    // One save at a time: autosave, Done, back and pause can all fire; running
+    // them concurrently caused false CONFLICTs and duplicate creates.
+    val saveMutex = remember { kotlinx.coroutines.sync.Mutex() }
+    // Bumped when a save starts; remote polls started earlier are discarded.
+    var saveGeneration by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
 
     // First-launch alpha disclaimer. Block all app behaviour behind this — we
@@ -407,9 +421,9 @@ fun AppleNotesApp() {
         }
         // Pull-to-refresh / menu refresh: reload in place (no full-screen
         // spinner), then patch whichever list state is current when it lands.
-        val refresh: () -> Unit = {
-            if (!refreshing) scope.launch {
-                refreshing = true
+        val runRefresh: (Boolean) -> Unit = { showSpinner ->
+            if (!refreshing && !quietRefreshing) scope.launch {
+                if (showSpinner) refreshing = true else quietRefreshing = true
                 try {
                     val client = AppleNotesClient(httpClient, s.session)
                     val notes = client.fetchRecents(limit = 1000)
@@ -426,11 +440,33 @@ fun AppleNotesApp() {
                     state = ScreenState.Login
                 } catch (e: Throwable) {
                     Log.e(TAG, "refresh failed", e)
-                    state = ScreenState.Error(e.message ?: e.toString())
+                    // Background refreshes fail silently (e.g. offline); only a
+                    // refresh the user asked for shows an error.
+                    if (showSpinner) state = ScreenState.Error(e.message ?: e.toString())
                 } finally {
                     refreshing = false
+                    quietRefreshing = false
                 }
             }
+        }
+        val refresh: () -> Unit = { runRefresh(true) }
+        // Keep the list current without the user pulling: on arrival, when
+        // the app returns to the foreground, and every 60s while visible.
+        LaunchedEffect(Unit) {
+            runRefresh(false)
+            while (true) {
+                delay(60_000)
+                if (lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                    runRefresh(false)
+                }
+            }
+        }
+        DisposableEffect(lifecycleOwner) {
+            val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+                if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) runRefresh(false)
+            }
+            lifecycleOwner.lifecycle.addObserver(obs)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
         }
         val signOut: () -> Unit = {
             cookieReader.clearAuthCookies()
@@ -475,6 +511,40 @@ fun AppleNotesApp() {
         }
         is ScreenState.Detail -> NoteDetailScreen(
             record = s.record,
+            editorKey = s.editorKey,
+            onCheckRemote = {
+                // Pull the latest version of the open note (Mac / iPhone
+                // edits). Skipped while saving; discarded if a save started
+                // meanwhile, so a stale read never replaces a newer record.
+                val cur = state as? ScreenState.Detail
+                if (cur != null && cur.editorKey == s.editorKey && cur.record.recordChangeTag != null && !saving) {
+                    val gen = saveGeneration
+                    val fresh = runCatching {
+                        AppleNotesClient(httpClient, cur.session).lookupNote(cur.record.recordName)
+                    }.getOrNull()
+                    val now = state as? ScreenState.Detail
+                    if (fresh != null && fresh.recordChangeTag != null &&
+                        fresh.recordChangeTag != cur.record.recordChangeTag &&
+                        !saving && gen == saveGeneration &&
+                        now != null && now.editorKey == cur.editorKey &&
+                        now.record.recordChangeTag == cur.record.recordChangeTag
+                    ) {
+                        Log.i(TAG, "remote change on open note ${fresh.recordName}")
+                        val body = fresh.stringField("TextDataEncrypted")
+                            ?.let { NoteBodyEditor.readVisibleTextFromBase64(it) }
+                        val patched = if (body == null) now.notesCache else {
+                            val (t, sn) = computeTitleAndSnippet(body)
+                            now.notesCache.map {
+                                if (it.recordName == fresh.recordName) it.copy(
+                                    title = t, snippet = sn,
+                                    modificationTimestampMs = System.currentTimeMillis(),
+                                ) else it
+                            }
+                        }
+                        state = now.copy(record = fresh, notesCache = patched)
+                    }
+                }
+            },
             backLabel = folderDisplayName(s.selectedFolder, s.folders),
             saving = saving,
             savedHint = lastSavedHint,
@@ -498,9 +568,15 @@ fun AppleNotesApp() {
                 // for the just-edited note already reflects our changes.
                 state = ScreenState.NotesList(s.session, s.notesCache, s.folders, s.selectedFolder)
             },
-            onSave = { newBody, isPureAppend, alsoExit, newSpans ->
+            onSave = { newBody, _, alsoExit, newSpans ->
                 scope.launch {
+                  saveMutex.withLock {
                     saving = true
+                    saveGeneration++
+                    // Base on the LATEST state for this editor, not the
+                    // snapshot captured when this lambda was built — an
+                    // earlier queued save may have changed the record.
+                    val s = (state as? ScreenState.Detail)?.takeIf { it.editorKey == s.editorKey } ?: s
                     try {
                         val uuid = ourReplicaUuid
                             ?: error("Device replica UUID not loaded yet — try again in a moment.")
@@ -554,6 +630,19 @@ fun AppleNotesApp() {
                                 folderRecordName = folderRecordName,
                             )
                             patchedCache = listOf(newSummary) + s.notesCache
+                        } else if (run {
+                                val b64 = s.record.stringField("TextDataEncrypted")
+                                val cur = b64?.let { NoteBodyEditor.readVisibleTextFromBase64(it) }
+                                val curSpans = b64?.let {
+                                    runCatching { NoteBodyEditor.parseAttributeRunsFromBase64(it) }.getOrNull()
+                                }
+                                cur == newBody && (newSpans == null || newSpans == curSpans)
+                            }) {
+                            // Already up to date (e.g. a queued save whose text
+                            // an earlier save already sent) — no network call.
+                            Log.i(TAG, "save: no changes vs iCloud, skipping")
+                            updated = s.record
+                            patchedCache = s.notesCache
                         } else {
                             // EXISTING NOTE: incremental modify path.
                             val tag = s.record.recordChangeTag!!
@@ -568,6 +657,7 @@ fun AppleNotesApp() {
                             // through the splice path which mirrors iCloud.com's
                             // pattern: slot promotion + split-and-tombstone +
                             // fresh ts on tombstones + new chunks for inserts.
+                            val isPureAppend = newBody.startsWith(originalBody) && newBody.length > originalBody.length
                             val newB64 = if (isPureAppend && newSpans == null) {
                                 val appended = newBody.removePrefix(originalBody)
                                 require(appended.isNotEmpty()) { "Pure-append marked but no new chars" }
@@ -638,11 +728,11 @@ fun AppleNotesApp() {
                         // gets replaced.
                         val current = state
                         val sameDetail = current is ScreenState.Detail &&
-                            current.record.recordName == s.record.recordName
+                            current.editorKey == s.editorKey
                         state = when {
                             sameDetail && current is ScreenState.Detail ->
                                 if (alsoExit) ScreenState.NotesList(current.session, patchedCache, current.folders, current.selectedFolder)
-                                else ScreenState.Detail(current.session, updated, patchedCache, current.folders, current.selectedFolder, pendingFolderRef = null)
+                                else current.copy(record = updated, notesCache = patchedCache, pendingFolderRef = null)
                             current is ScreenState.NotesList ->
                                 current.copy(notes = patchedCache)
                             else -> current
@@ -678,6 +768,7 @@ fun AppleNotesApp() {
                     } finally {
                         saving = false
                     }
+                  }
                 }
             },
             onDelete = {
@@ -788,6 +879,8 @@ internal fun computeTitleAndSnippet(body: String): Pair<String, String> {
 @Composable
 private fun NoteDetailScreen(
     record: NoteRecord,
+    editorKey: String = record.recordName,
+    onCheckRemote: suspend () -> Unit = {},
     backLabel: String,
     onBack: () -> Unit,
     onSave: (newBody: String, isPureAppend: Boolean, alsoExit: Boolean, newSpans: List<NoteBodyEditor.AttrSpan>?) -> Unit,
@@ -804,7 +897,7 @@ private fun NoteDetailScreen(
     val shareContext = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     // Set when the last save attempt failed; cleared by a successful save.
-    var saveFailed by remember(record.recordName) { mutableStateOf(false) }
+    var saveFailed by remember(editorKey) { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
     LaunchedEffect(lastSavedAtMs) { saveFailed = false }
     LaunchedEffect(savedHint) {
@@ -850,10 +943,10 @@ private fun NoteDetailScreen(
             else -> originalBody.substring(firstNl + 1)
         }
     }
-    var titleDraft by remember(record.recordName, record.recordChangeTag) {
+    var titleDraft by remember(editorKey) {
         mutableStateOf(initialTitle)
     }
-    var bodyDraft by remember(record.recordName, record.recordChangeTag) {
+    var bodyDraft by remember(editorKey) {
         mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(initialBody))
     }
     val fullBodyForSave = when {
@@ -901,7 +994,7 @@ private fun NoteDetailScreen(
                     it.style != NoteBodyEditor.ParagraphStyle.TITLE)
         } || originalBody.contains('\uFFFC')
     }
-    var viewMode by remember(record.recordName, record.recordChangeTag) {
+    var viewMode by remember(editorKey) {
         mutableStateOf(hasRichFormatting && initialBody.isNotEmpty())
     }
 
@@ -909,12 +1002,12 @@ private fun NoteDetailScreen(
     // FULL visible body (title + "\n" + body) — same coordinate space as the
     // proto. Toolbar mutations operate on body-relative ranges and we add the
     // title prefix length when applying.
-    var spansDraft by remember(record.recordName, record.recordChangeTag) {
+    var spansDraft by remember(editorKey) {
         mutableStateOf(attrSpans)
     }
     // Track the previous full-body text so we can keep [spansDraft] in sync
     // with character insertions/deletions.
-    var prevFullBody by remember(record.recordName, record.recordChangeTag) {
+    var prevFullBody by remember(editorKey) {
         mutableStateOf(originalBody)
     }
     LaunchedEffect(fullBodyForSave) {
@@ -924,6 +1017,84 @@ private fun NoteDetailScreen(
     }
     // Format-only changes need to mark the note as modified so save fires.
     if (spansDraft != attrSpans) isModified = true
+
+    // ---- Keeping the editor and iCloud in step -------------------------------
+    // `syncedBody` = the server text our drafts are currently based on.
+    // `submittedBody/Spans` = what our most recent save sent.
+    var syncedBody by remember(editorKey) { mutableStateOf(originalBody) }
+    var submittedBody by remember(editorKey) { mutableStateOf<String?>(null) }
+    var submittedSpans by remember(editorKey) { mutableStateOf<List<NoteBodyEditor.AttrSpan>?>(null) }
+    var remoteNotice by remember { mutableStateOf<String?>(null) }
+
+    fun setDrafts(full: String, spans: List<NoteBodyEditor.AttrSpan>) {
+        val attachFirst = full.substringBefore('\n').contains('\uFFFC')
+        val nl = full.indexOf('\n')
+        val t = when { attachFirst -> ""; nl < 0 -> full; else -> full.substring(0, nl) }
+        val b = when { attachFirst -> full; nl < 0 -> ""; else -> full.substring(nl + 1) }
+        titleDraft = t
+        // Keep the caret where it was (clamped) so a remote merge doesn't jump it.
+        val sel = bodyDraft.selection
+        bodyDraft = androidx.compose.ui.text.input.TextFieldValue(
+            b,
+            androidx.compose.ui.text.TextRange(sel.start.coerceAtMost(b.length), sel.end.coerceAtMost(b.length)),
+        )
+        spansDraft = spans
+        prevFullBody = full
+    }
+
+    // Wrapper every save in this screen goes through, so we know what we sent.
+    val save: (String, Boolean, Boolean, List<NoteBodyEditor.AttrSpan>?) -> Unit = { body, pure, exit, sp ->
+        submittedBody = body
+        submittedSpans = sp
+        onSave(body, pure, exit, sp)
+    }
+
+    // The record behind this editor changed: our own save landed, or another
+    // device edited the note. Never blindly reset the drafts — that used to
+    // wipe whatever was typed while a save was in flight.
+    LaunchedEffect(record.recordChangeTag) {
+        val newBase = originalBody
+        when {
+            newBase == syncedBody -> {
+                // Text unchanged (format-only or housekeeping update).
+                if (fullBodyForSave == newBase && submittedSpans != null && spansDraft == submittedSpans) {
+                    spansDraft = attrSpans
+                }
+            }
+            newBase == submittedBody -> {
+                // Our save landed. Keep anything typed since; if nothing was,
+                // adopt the server's spans so we don't think we're modified.
+                syncedBody = newBase
+                if (fullBodyForSave == newBase) {
+                    spansDraft = attrSpans
+                    prevFullBody = newBase
+                }
+            }
+            fullBodyForSave == syncedBody || fullBodyForSave == newBase -> {
+                // Remote edit, no local changes pending: show theirs.
+                syncedBody = newBase
+                setDrafts(newBase, attrSpans)
+            }
+            else -> {
+                // Remote edit while we have unsaved local edits: merge.
+                val merged = TextMerge.merge3(syncedBody, fullBodyForSave, newBase)
+                syncedBody = newBase
+                if (merged != null) {
+                    setDrafts(merged, syncSpansToText(newBase, attrSpans, merged))
+                    remoteNotice = "Updated with changes from another device"
+                } else {
+                    remoteNotice = "This note also changed on another device at the same spot. " +
+                        "Your version is kept and will be saved."
+                }
+            }
+        }
+    }
+    LaunchedEffect(remoteNotice) {
+        remoteNotice?.let {
+            snackbarHostState.showSnackbar(it)
+            remoteNotice = null
+        }
+    }
 
     // Live body-only spans for formatted view (mirrors any draft mutation).
     val bodyAttrSpans = remember(titleDraft, fullBodyForSave, spansDraft) {
@@ -947,7 +1118,7 @@ private fun NoteDetailScreen(
     // we kick off an async lookup, decode the result by attachment type
     // ("com.apple.notes.table" → table grid; "public.png/jpeg/heic" → image
     // bytes), and feed the cache into FormattedNoteBody.
-    val attachmentCache = remember(record.recordName, record.recordChangeTag) {
+    val attachmentCache = remember(editorKey) {
         mutableStateOf<Map<String, AttachmentContent>>(emptyMap())
     }
     LaunchedEffect(record.recordName, record.recordChangeTag, onFetchAttachment) {
@@ -981,7 +1152,39 @@ private fun NoteDetailScreen(
     DisposableEffect(lifecycleOwner, isModified, fullBodyForSave, isPureAppend) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE && isModified && !saving) {
-                onSave(fullBodyForSave, isPureAppend, false, spansDraft)
+                save(fullBodyForSave, isPureAppend, false, spansDraft)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Autosave ~1s after typing stops, like Apple Notes. Waits for any save
+    // in flight (re-runs when `saving` flips back), doesn't create empty new
+    // notes, and after a failed save only retries once the text changes.
+    LaunchedEffect(fullBodyForSave, spansDraft, saving) {
+        if (!isModified || saving) return@LaunchedEffect
+        if (record.recordChangeTag == null && fullBodyForSave.isBlank()) return@LaunchedEffect
+        if (fullBodyForSave == submittedBody && spansDraft == submittedSpans) return@LaunchedEffect
+        delay(1200)
+        save(fullBodyForSave, isPureAppend, false, spansDraft)
+    }
+
+    // Pick up edits made on other devices while this note is open: on return
+    // to the app and every 8s while visible.
+    val checkScope = rememberCoroutineScope()
+    LaunchedEffect(editorKey) {
+        while (true) {
+            delay(8_000)
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                runCatching { onCheckRemote() }
+            }
+        }
+    }
+    DisposableEffect(lifecycleOwner, editorKey) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                checkScope.launch { runCatching { onCheckRemote() } }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -989,15 +1192,18 @@ private fun NoteDetailScreen(
     }
 
     val onBackOrSave: () -> Unit = {
+        val alreadySubmitted = fullBodyForSave == submittedBody && spansDraft == submittedSpans
         if (isModified && saveFailed && !saving) {
             // Saving already failed (offline / conflict). Don't trap the user
             // in a retry loop — ask before leaving.
             showDiscardDialog = true
-        } else if (isModified && !saving) {
-            // Save and navigate atomically. Parent handles the navigation in
-            // the save's success callback (sees alsoExit=true).
-            onSave(fullBodyForSave, isPureAppend, true, spansDraft)
+        } else if (isModified && !alreadySubmitted) {
+            // Save and navigate. Queued behind any save in flight; the parent
+            // navigates when it lands (alsoExit=true).
+            save(fullBodyForSave, isPureAppend, true, spansDraft)
         } else {
+            // Nothing new to save (an in-flight save finishes in the
+            // background and patches the list).
             onBack()
         }
     }
@@ -1006,7 +1212,7 @@ private fun NoteDetailScreen(
     // instead of closing the activity. Mirrors the back-arrow's behaviour
     // (save-if-modified, then exit). Disabled while saving so a tap on
     // "Save" → back doesn't fire twice.
-    androidx.activity.compose.BackHandler(enabled = !saving) {
+    androidx.activity.compose.BackHandler {
         onBackOrSave()
     }
 
@@ -1017,7 +1223,7 @@ private fun NoteDetailScreen(
     var focusBodyWhenReady by remember { mutableStateOf(false) }
     // Sticky "editing" flag: stays on while menus/dialogs from the format
     // toolbar briefly take focus, and is cleared by Done.
-    var editSession by remember(record.recordName) { mutableStateOf(false) }
+    var editSession by remember(editorKey) { mutableStateOf(false) }
     val titleFocus = remember { FocusRequester() }
     // Draft notes open straight into the keyboard on the title line, like
     // tapping compose on iOS.
@@ -1054,7 +1260,9 @@ private fun NoteDetailScreen(
             val newFull = fullBodyForSave.removeRange(fullPos, fullPos + 1)
             val newSpans = removeCharFromSpans(spansDraft, fullPos)
             attName?.let(onQueueAttachmentDelete)
-            onSave(newFull, false, false, newSpans)
+            // Show the result immediately; the save catches up in the background.
+            setDrafts(newFull, newSpans)
+            save(newFull, false, false, newSpans)
         }
     }
 
@@ -1108,7 +1316,13 @@ private fun NoteDetailScreen(
                         AppleBarButton(text = "Done", bold = true, enabled = !saving) {
                             focusManager.clearFocus()
                             editSession = false
-                            if (isModified) onSave(fullBodyForSave, isPureAppend, false, spansDraft)
+                            // Back to the reading view when the note has
+                            // formatting/attachments (checklists are tappable there).
+                            viewMode = bodyDraft.text.contains('\uFFFC') || bodyAttrSpans.any {
+                                it.isAttachment || (it.style != NoteBodyEditor.ParagraphStyle.BODY &&
+                                    it.style != NoteBodyEditor.ParagraphStyle.TITLE)
+                            }
+                            if (isModified) save(fullBodyForSave, isPureAppend, false, spansDraft)
                         }
                     }
                 },
@@ -1216,7 +1430,7 @@ private fun NoteDetailScreen(
                                 fullBodyForSave, spansDraft, fullPos,
                             )
                             // Auto-save the toggle so check state persists.
-                            onSave(fullBodyForSave, false, false, spansDraft)
+                            save(fullBodyForSave, false, false, spansDraft)
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1301,7 +1515,7 @@ private fun NoteDetailScreen(
             dismissButton = {
                 TextButton(onClick = {
                     showDiscardDialog = false
-                    onSave(fullBodyForSave, isPureAppend, true, spansDraft)
+                    save(fullBodyForSave, isPureAppend, true, spansDraft)
                 }) { Text("Try Again") }
             },
         )
