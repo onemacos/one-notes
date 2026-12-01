@@ -241,6 +241,8 @@ internal fun NotesListScreen(
     /** Called when the user starts searching, so note texts can be loaded. */
     onSearchStarted: () -> Unit = {},
     searchIndexing: Boolean = false,
+    /** Non-null when syncing with iCloud is currently failing. */
+    syncStatus: String? = null,
 ) {
     var query by remember { mutableStateOf("") }
     LaunchedEffect(query.isNotBlank()) { if (query.isNotBlank()) onSearchStarted() }
@@ -291,7 +293,7 @@ internal fun NotesListScreen(
         bottomBar = {
             val n = notesInFolder.size
             AppleBottomToolbar(
-                caption = if (n == 1) "1 Note" else "$n Notes",
+                caption = (if (n == 1) "1 Note" else "$n Notes") + (syncStatus?.let { " · $it" } ?: ""),
                 trailing = {
                     if (selectedFolder != TRASH_RECORD_NAME) {
                         AppleBarButton(icon = Icons.Outlined.EditNote, contentDescription = "New note", onClick = onCreateNote)

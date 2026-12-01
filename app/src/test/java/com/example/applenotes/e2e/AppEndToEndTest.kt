@@ -206,6 +206,42 @@ class AppEndToEndTest {
     }
 
     @Test
+    fun macEditAppearsWithoutAnyRefresh() {
+        // Real timing: the app polls iCloud on its own; no resume, no pull-to-refresh.
+        SyncConfig.periodicSync = true
+        SyncConfig.zonePollMs = 500
+        launch()
+        openNote("Shopping")
+        fake.editOnMac("N-SHOP", "Shopping\nmilk\neggs\ntyped on mac", keepDate = true)
+        eventually("Mac edit visible in the open note") { shown("typed on mac") }
+    }
+
+    @Test
+    fun macEditMovesNoteToTopEvenWithStaleDate() {
+        SyncConfig.periodicSync = true
+        SyncConfig.zonePollMs = 500
+        launch()
+        // Todo is the oldest note in Notes; edit it on the Mac without a new date.
+        fake.editOnMac("N-TODO", "Todo\nbuy milk and bread", keepDate = true)
+        eventually("Todo moved above Shopping with its new preview") {
+            shown("buy milk and bread") && run {
+                val todo = rule.onAllNodesWithText("Todo", useUnmergedTree = true).fetchSemanticsNodes().first()
+                val shop = rule.onAllNodesWithText("Shopping", useUnmergedTree = true).fetchSemanticsNodes().first()
+                todo.boundsInRoot.top < shop.boundsInRoot.top
+            }
+        }
+    }
+
+    @Test
+    fun noteCreatedOnMacAppearsInList() {
+        SyncConfig.periodicSync = true
+        SyncConfig.zonePollMs = 500
+        launch()
+        fake.createOnMac("N-NEWMAC", "Fresh idea\nfrom the mac")
+        eventually("new Mac note listed") { shown("Fresh idea") }
+    }
+
+    @Test
     fun remoteAndLocalEditsAreMerged() {
         SyncConfig.autosaveDelayMs = 600_000 // keep the local edit unsaved
         launch()

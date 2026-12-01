@@ -158,14 +158,25 @@ class FakeICloud {
         records.values.filter { it.type == "Note" && bodyOf(it.name)?.contains(text) == true }.map { it.name }
 
     /** Simulate an edit made on a Mac: splice [newText] in as another replica. */
+    /** A note created on a Mac. */
     @Synchronized
-    fun editOnMac(name: String, newText: String) {
+    fun createOnMac(name: String, text: String, folder: String = DEFAULT) = note(name, text, folder, minutesAgo = 0)
+
+    /**
+     * Simulate an edit made on a Mac: splice [newText] in as another replica.
+     * [keepDate] mimics real Apple Notes, which often leaves ModificationDate
+     * unchanged when editing an existing note.
+     */
+    @Synchronized
+    fun editOnMac(name: String, newText: String, keepDate: Boolean = false) {
         val r = records.getValue(name)
         val cur64 = r.fields["TextDataEncrypted"]!!.jsonObject["value"]!!.jsonPrimitive.content
         val out = NoteAppender.setBodyBase64(cur64, macReplica, newText, System.currentTimeMillis() / 1000)
         r.fields = JsonObject(r.fields + mapOf(
             "TextDataEncrypted" to typed("ENCRYPTED_BYTES", JsonPrimitive(out)),
             "TitleEncrypted" to typed("ENCRYPTED_BYTES", JsonPrimitive(b64(newText.substringBefore('\n')))),
+            "SnippetEncrypted" to typed("ENCRYPTED_BYTES", JsonPrimitive(b64(newText.substringAfter('\n', "").substringBefore('\n')))),
+        ) + if (keepDate) emptyMap() else mapOf(
             "ModificationDate" to typed("TIMESTAMP", JsonPrimitive(System.currentTimeMillis())),
         ))
         touch(r)

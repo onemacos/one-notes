@@ -226,7 +226,7 @@ private sealed interface ScreenState {
 /** Sync timing knobs (tests shorten or disable them). */
 internal object SyncConfig {
     /** How often to ask iCloud for zone changes while the app is in front. */
-    @Volatile var zonePollMs: Long = 5_000L
+    @Volatile var zonePollMs: Long = 2_500L // iCloud.com polls changes/zone every ~2.5 s
     /** Idle time after the last keystroke before autosaving. */
     @Volatile var autosaveDelayMs: Long = 1_200L
     /** Periodic polling on/off (resume-triggered syncs always run). */
@@ -370,6 +370,17 @@ fun AppleNotesApp(
     // Updates the list and, unless a save is in flight, the open note
     // (the editor merges remote edits into local typing).
     val syncMutex = remember { kotlinx.coroutines.sync.Mutex() }
+    // When we saw each note change. Apple's clients often don't bump a note's
+    // ModificationDate when you edit an existing note (observed Dec 2026: an
+    // edit synced within seconds but its date stayed ~20 h old), so ordering
+    // by the server date alone left freshly edited notes buried with old times.
+    val seenChangeAt = remember { HashMap<String, Long>() }
+    // Shown under the note count when syncing is failing, so it's never silent.
+    var syncProblem by remember { mutableStateOf<String?>(null) }
+    fun withSeenTimes(list: List<NoteSummary>): List<NoteSummary> = list.map { n ->
+        val seen = seenChangeAt[n.recordName] ?: return@map n
+        if ((n.modificationTimestampMs ?: 0L) >= seen) n else n.copy(modificationTimestampMs = seen)
+    }.sortedByDescending { it.modificationTimestampMs ?: 0L }
     suspend fun syncOnce() {
         val token = zoneToken ?: return
         val session = when (val st = state) {
@@ -394,8 +405,11 @@ fun AppleNotesApp(
             // so the next tick re-reads these changes after the save lands.
             if (saving || gen != saveGeneration) return
             zoneToken = tok
+            syncProblem = null
             val noteChanges = changed.filter { it.record.recordType == "Note" || it.deleted }
             if (noteChanges.isEmpty()) return
+            val observedAt = System.currentTimeMillis()
+            noteChanges.forEach { if (!it.deleted) seenChangeAt[it.record.recordName] = observedAt }
             // Keep the search index current.
             if (noteTexts.isNotEmpty()) {
                 val updated = noteTexts.toMutableMap()
@@ -416,7 +430,7 @@ fun AppleNotesApp(
                     val sum = noteSummaryOf(c.record)
                     if (sum.deleted) byName.remove(rn) else byName[rn] = sum
                 }
-                return byName.values.sortedByDescending { it.modificationTimestampMs ?: 0L }
+                return withSeenTimes(byName.values.toList())
             }
             // Folders referenced for the first time (e.g. created on a Mac) are looked up below.
             when (val st = state) {
@@ -429,10 +443,15 @@ fun AppleNotesApp(
                 }
                 is ScreenState.Detail -> {
                     val mine = noteChanges.firstOrNull { it.record.recordName == st.record.recordName }
-                    val fresh = mine?.record?.takeIf {
-                        !mine.deleted && it.recordChangeTag != st.record.recordChangeTag &&
-                            it.rawFields.containsKey("TextDataEncrypted")
+                    var fresh = mine?.record?.takeIf {
+                        !mine.deleted && it.recordChangeTag != st.record.recordChangeTag
                     }
+                    // Changes normally carry the full text; if one ever doesn't,
+                    // fetch the note rather than miss the edit.
+                    if (fresh != null && !fresh.rawFields.containsKey("TextDataEncrypted")) {
+                        fresh = runCatching { client.lookupNote(fresh!!.recordName) }.getOrNull()
+                    }
+                    if (saving || gen != saveGeneration) return
                     if (mine != null && (mine.deleted || noteSummaryOf(mine.record).deleted)) {
                         lastSavedHint = "This note was deleted on another device."
                     }
@@ -446,20 +465,23 @@ fun AppleNotesApp(
         } catch (e: SyncTokenExpiredException) {
             Log.w(TAG, "sync token expired — full refresh", e)
             zoneToken = null
-            val st = state
-            if (st is ScreenState.NotesList) runCatching {
-                val client = AppleNotesClient(httpClient, st.session)
-                val notes = client.fetchRecents(limit = 1000).filter { !it.deleted }
-                    .sortedByDescending { it.modificationTimestampMs ?: 0L }
+            val session = (state as? ScreenState.NotesList)?.session ?: (state as? ScreenState.Detail)?.session
+            if (session != null) runCatching {
+                val client = AppleNotesClient(httpClient, session)
+                val notes = withSeenTimes(client.fetchRecents(limit = 1000).filter { !it.deleted })
                 zoneToken = client.lastSyncToken
-                val now = state
-                if (now is ScreenState.NotesList) state = now.copy(notes = notes)
+                when (val now = state) {
+                    is ScreenState.NotesList -> state = now.copy(notes = notes)
+                    is ScreenState.Detail -> state = now.copy(notesCache = notes)
+                    else -> {}
+                }
             }
         } catch (e: SessionExpiredException) {
             cookieReader.clearAuthCookies()
             state = ScreenState.Login
         } catch (e: Throwable) {
             Log.w(TAG, "zone sync failed (will retry)", e)
+            syncProblem = if (e is java.io.IOException) "Offline — will sync when connected" else "Can't sync right now — retrying"
         } finally {
             syncMutex.unlock()
         }
@@ -572,9 +594,7 @@ fun AppleNotesApp(
                 if (showSpinner) refreshing = true else quietRefreshing = true
                 try {
                     val client = AppleNotesClient(httpClient, s.session)
-                    val notes = client.fetchRecents(limit = 1000)
-                        .filter { !it.deleted }
-                        .sortedByDescending { it.modificationTimestampMs ?: 0L }
+                    val notes = withSeenTimes(client.fetchRecents(limit = 1000).filter { !it.deleted })
                     client.lastSyncToken?.let { zoneToken = it }
                     val folderIds = notes.mapNotNull { it.folderRecordName }.toSet()
                     val folders = runCatching { client.lookupFolders(folderIds) }.getOrElse { s.folders }
@@ -639,6 +659,7 @@ fun AppleNotesApp(
                 onSignOut = signOut,
                 noteTexts = noteTexts,
                 searchIndexing = searchIndexing,
+                syncStatus = syncProblem,
                 onSearchStarted = {
                     val missing = s.notes.map { it.recordName }.filter { it !in noteTexts }
                     if (missing.isNotEmpty() && !searchIndexing) scope.launch {
