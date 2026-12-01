@@ -77,9 +77,12 @@ class AppEndToEndTest {
                 })
             }
         }
-        // First launch shows the one-time alpha warning; accept it like a user.
-        eventually("alpha warning") { shown("I understand") }
-        rule.onAllNodesWithText("I understand", substring = true, useUnmergedTree = true)[0].performClick()
+        // First launch shows the one-time alpha warning (remembered after
+        // that, also across tests); accept it like a user when it appears.
+        eventually("app started") { shown("I understand") || (waitFor != null && shown(waitFor)) || waitFor == null }
+        if (shown("I understand")) {
+            rule.onAllNodesWithText("I understand", substring = true, useUnmergedTree = true)[0].performClick()
+        }
         if (waitFor != null) waitForText(waitFor)
     }
 
