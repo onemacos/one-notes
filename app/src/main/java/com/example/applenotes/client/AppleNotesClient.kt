@@ -83,6 +83,14 @@ class AppleNotesClient(
     private var session: ICloudSession = initialSession
     private val cookies = CookieReader()
 
+    /**
+     * CloudKit zone sync token captured from the most recent records/query
+     * (we always send getCurrentSyncToken=true). Feed it to [fetchZoneChanges]
+     * to get only what changed since — the mechanism iCloud.com uses to stay live.
+     */
+    var lastSyncToken: String? = null
+        private set
+
     suspend fun fetchRecents(limit: Int = 50): List<NoteSummary> {
         // CloudKit's "recents" SearchIndex paginates aggressively (returns ~13
         // records per page even when we ask for more). It hands back a
@@ -132,6 +140,7 @@ class AppleNotesClient(
                 error("CloudKit records/query HTTP $status: ${raw.take(800)}")
             }
             val parsed = LENIENT_JSON.decodeFromString(QueryResponse.serializer(), raw)
+            if (page == 0 && parsed.syncToken != null) lastSyncToken = parsed.syncToken
             val pageResults = (parsed.records ?: emptyList()).map { rec ->
                 NoteSummary(
                     recordName = rec.recordName ?: "",
@@ -376,6 +385,106 @@ class AppleNotesClient(
         if (status !in 200..299) error("CloudKit deleteAttachment HTTP $status: ${raw.take(400)}")
         val parsed = LENIENT_JSON.decodeFromString(QueryResponse.serializer(), raw)
         return parsed.records.orEmpty().count { it.serverErrorCode == null }
+    }
+
+    /**
+     * Everything that changed in the Notes zone since [syncToken] (iCloud.com's
+     * live-sync mechanism). Returns full records for changed Notes,
+     * Attachments, etc., plus the next token. Throws
+     * [SyncTokenExpiredException] when the token is no longer accepted.
+     */
+    suspend fun fetchZoneChanges(syncToken: String, resultsLimit: Int = 200): ZoneChanges {
+        val payload: JsonObject = buildJsonObject {
+            putJsonArray("zones") {
+                add(buildJsonObject {
+                    put("zoneID", buildJsonObject { put("zoneName", "Notes") })
+                    put("syncToken", syncToken)
+                    put("resultsLimit", resultsLimit)
+                })
+            }
+        }
+        val (status, raw) = postJson("/changes/zone", payload)
+        if (status == 400 || status == 410) throw SyncTokenExpiredException("changes/zone HTTP $status: ${raw.take(200)}")
+        if (status !in 200..299) error("CloudKit changes/zone HTTP $status: ${raw.take(400)}")
+        val zone = LENIENT_JSON.decodeFromString(ZoneChangesResponse.serializer(), raw).zones?.firstOrNull()
+            ?: error("changes/zone returned no zone")
+        zone.serverErrorCode?.let { code ->
+            if (code.contains("TOKEN", ignoreCase = true) || code == "BAD_REQUEST" || code == "ZONE_NOT_FOUND") {
+                throw SyncTokenExpiredException("changes/zone: $code ${zone.reason ?: ""}")
+            }
+            error("changes/zone: $code ${zone.reason ?: ""}")
+        }
+        val records = zone.records.orEmpty().mapNotNull { r ->
+            val rn = r.recordName ?: return@mapNotNull null
+            ChangedRecord(
+                NoteRecord(rn, r.recordType, r.recordChangeTag, r.fields ?: emptyMap()),
+                deleted = r.deleted == true,
+            )
+        }
+        if (records.isNotEmpty()) Log.i(TAG, "zone changes: ${records.size} records (${records.groupingBy { it.record.recordType }.eachCount()})")
+        return ZoneChanges(records, zone.syncToken ?: syncToken, zone.moreComing == true)
+    }
+
+    /**
+     * Move a note to another folder — exactly how Apple's apps do it, which
+     * also covers "Delete" (move to TrashFolder-CloudKit = Recently Deleted)
+     * and "Recover" (move back out). Updates Folder, Folders and
+     * FoldersModificationDate; retries once on a change-tag CONFLICT.
+     */
+    suspend fun moveNote(record: NoteRecord, targetFolderRecordName: String): NoteRecord {
+        var current = record
+        repeat(2) { attempt ->
+            val existingRef = current.rawFields["Folder"] as? JsonObject
+            val existingValue = existingRef?.get("value") as? JsonObject
+            val refValue = buildJsonObject {
+                put("recordName", targetFolderRecordName)
+                put("action", (existingValue?.get("action") as? JsonPrimitive)?.content ?: "VALIDATE")
+                val zone = existingValue?.get("zoneID")
+                if (zone != null) put("zoneID", zone)
+                else put("zoneID", buildJsonObject { put("zoneName", "Notes") })
+            }
+            val payload: JsonObject = buildJsonObject {
+                put("zoneID", buildJsonObject { put("zoneName", "Notes") })
+                putJsonArray("operations") {
+                    add(buildJsonObject {
+                        put("operationType", "update")
+                        put("record", buildJsonObject {
+                            put("recordName", current.recordName)
+                            put("recordType", current.recordType ?: "Note")
+                            current.recordChangeTag?.let { put("recordChangeTag", it) }
+                            put("fields", buildJsonObject {
+                                put("Folder", buildJsonObject {
+                                    put("type", "REFERENCE"); put("value", refValue)
+                                })
+                                put("Folders", buildJsonObject {
+                                    put("type", "REFERENCE_LIST")
+                                    putJsonArray("value") { add(refValue) }
+                                })
+                                put("FoldersModificationDate", buildJsonObject {
+                                    put("type", "TIMESTAMP"); put("value", System.currentTimeMillis())
+                                })
+                            })
+                        })
+                    })
+                }
+            }
+            Log.i(TAG, "moveNote ${current.recordName} → $targetFolderRecordName (attempt ${attempt + 1})")
+            val (status, raw) = postJson("/records/modify", payload)
+            if (status !in 200..299) error("CloudKit moveNote HTTP $status: ${raw.take(400)}")
+            val rec = LENIENT_JSON.decodeFromString(QueryResponse.serializer(), raw).records?.firstOrNull()
+                ?: error("moveNote returned no record")
+            val err = rec.serverErrorCode
+            if (err == null) {
+                return NoteRecord(rec.recordName ?: current.recordName, rec.recordType, rec.recordChangeTag, rec.fields ?: emptyMap())
+                    .let { moved -> if (moved.rawFields.containsKey("TextDataEncrypted")) moved else lookupNote(moved.recordName) }
+            }
+            if (err == "CONFLICT" && attempt == 0) {
+                current = lookupNote(current.recordName)
+            } else {
+                error("moveNote: $err ${rec.reason ?: ""}")
+            }
+        }
+        error("moveNote: conflict persisted")
     }
 
     suspend fun deleteNote(recordName: String, recordChangeTag: String): String {
@@ -814,4 +923,39 @@ private data class RecordSummary(
     val modified: JsonElement? = null,
     val serverErrorCode: String? = null,
     val reason: String? = null,
+    /** Set on records returned by changes/zone that were deleted. */
+    val deleted: Boolean? = null,
+)
+
+@Serializable
+private data class ZoneChangesResponse(
+    val zones: List<ZoneChangesZone>? = null,
+)
+
+@Serializable
+private data class ZoneChangesZone(
+    val syncToken: String? = null,
+    val moreComing: Boolean? = null,
+    val records: List<RecordSummary>? = null,
+    val serverErrorCode: String? = null,
+    val reason: String? = null,
+)
+
+/** One record from a zone-changes pull. */
+data class ChangedRecord(val record: NoteRecord, val deleted: Boolean)
+
+/** Result of [AppleNotesClient.fetchZoneChanges]. */
+data class ZoneChanges(val records: List<ChangedRecord>, val syncToken: String?, val moreComing: Boolean)
+
+/** The zone sync token is no longer valid — do a full refresh to get a new one. */
+class SyncTokenExpiredException(message: String) : Exception(message)
+
+/** Build a NoteSummary from a Note record's fields (list-view data). */
+fun noteSummaryOf(rec: NoteRecord): NoteSummary = NoteSummary(
+    recordName = rec.recordName,
+    title = rec.rawFields["TitleEncrypted"]?.let(::decodeEncryptedString),
+    snippet = rec.rawFields["SnippetEncrypted"]?.let(::decodeEncryptedString),
+    modificationTimestampMs = rec.rawFields["ModificationDate"]?.let(::extractStringValue)?.toLongOrNull(),
+    deleted = rec.rawFields["Deleted"]?.let(::extractStringValue) == "1",
+    folderRecordName = rec.rawFields["Folder"]?.let(::extractReferenceRecordName),
 )

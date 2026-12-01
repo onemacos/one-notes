@@ -130,6 +130,10 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.DriveFileMove
+import androidx.compose.material.icons.outlined.DeleteForever
+import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.IosShare
@@ -145,6 +149,10 @@ import com.example.applenotes.auth.DeviceIdentity
 import com.example.applenotes.auth.ICloudSession
 import com.example.applenotes.auth.USER_AGENT
 import com.example.applenotes.client.AppleNotesClient
+import com.example.applenotes.client.extractReferenceRecordName
+import com.example.applenotes.client.noteSummaryOf
+import com.example.applenotes.client.SyncTokenExpiredException
+import com.example.applenotes.client.ChangedRecord
 import com.example.applenotes.client.AttachmentAssets
 import com.example.applenotes.client.FolderSummary
 import com.example.applenotes.client.NoteRecord
@@ -215,16 +223,26 @@ private sealed interface ScreenState {
 }
 
 
+/** Sync timing knobs (tests shorten or disable them). */
+internal object SyncConfig {
+    /** How often to ask iCloud for zone changes while the app is in front. */
+    @Volatile var zonePollMs: Long = 5_000L
+    /** Idle time after the last keystroke before autosaving. */
+    @Volatile var autosaveDelayMs: Long = 1_200L
+    /** Periodic polling on/off (resume-triggered syncs always run). */
+    @Volatile var periodicSync: Boolean = true
+}
+
 @Composable
-fun AppleNotesApp() {
+fun AppleNotesApp(
+    httpClientFactory: () -> HttpClient = { HttpClient(OkHttp) { expectSuccess = false } },
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val cookieReader = remember { CookieReader() }
-    val httpClient = remember {
-        HttpClient(OkHttp) {
-            expectSuccess = false
-        }
-    }
+    val httpClient = remember { httpClientFactory() }
+    // Current CloudKit zone sync token; zone-changes pulls start from here.
+    var zoneToken by remember { mutableStateOf<String?>(null) }
 
     var state by remember { mutableStateOf<ScreenState>(ScreenState.Splash) }
     var saving by remember { mutableStateOf(false) }
@@ -294,6 +312,7 @@ fun AppleNotesApp() {
         val notes = client.fetchRecents(limit = 1000)
             .filter { !it.deleted }
             .sortedByDescending { it.modificationTimestampMs ?: 0L }
+        zoneToken = client.lastSyncToken
         val folderIds = notes.mapNotNull { it.folderRecordName }.toSet()
         val folders = runCatching { client.lookupFolders(folderIds) }.getOrElse {
             Log.w(TAG, "lookupFolders failed; falling back to ID-only list", it)
@@ -332,6 +351,110 @@ fun AppleNotesApp() {
         } else {
             ScreenState.Login
         }
+    }
+
+    // ---- Live sync (iCloud.com's mechanism): pull zone changes since our
+    // sync token every few seconds while in front, and on every resume.
+    // Updates the list and, unless a save is in flight, the open note
+    // (the editor merges remote edits into local typing).
+    val syncMutex = remember { kotlinx.coroutines.sync.Mutex() }
+    suspend fun syncOnce() {
+        val token = zoneToken ?: return
+        val session = when (val st = state) {
+            is ScreenState.NotesList -> st.session
+            is ScreenState.Detail -> st.session
+            else -> return
+        }
+        if (saving || !syncMutex.tryLock()) return
+        try {
+            val gen = saveGeneration
+            val client = AppleNotesClient(httpClient, session)
+            var tok = token
+            val changed = mutableListOf<ChangedRecord>()
+            var pages = 0
+            do {
+                val z = client.fetchZoneChanges(tok)
+                changed += z.records
+                tok = z.syncToken ?: tok
+                pages++
+            } while (z.moreComing && pages < 5)
+            // A save started meanwhile: drop this pull and keep the old token,
+            // so the next tick re-reads these changes after the save lands.
+            if (saving || gen != saveGeneration) return
+            zoneToken = tok
+            val noteChanges = changed.filter { it.record.recordType == "Note" || it.deleted }
+            if (noteChanges.isEmpty()) return
+            fun patch(list: List<NoteSummary>): List<NoteSummary> {
+                val byName = LinkedHashMap<String, NoteSummary>()
+                list.forEach { byName[it.recordName] = it }
+                for (c in noteChanges) {
+                    val rn = c.record.recordName
+                    if (c.deleted) { byName.remove(rn); continue }
+                    val sum = noteSummaryOf(c.record)
+                    if (sum.deleted) byName.remove(rn) else byName[rn] = sum
+                }
+                return byName.values.sortedByDescending { it.modificationTimestampMs ?: 0L }
+            }
+            // Folders referenced for the first time (e.g. created on a Mac) are looked up below.
+            when (val st = state) {
+                is ScreenState.NotesList -> {
+                    val notes = patch(st.notes)
+                    val missing = notes.mapNotNull { it.folderRecordName }.toSet() - st.folders.map { it.recordName }.toSet()
+                    val folders = if (missing.isEmpty()) st.folders
+                        else st.folders + runCatching { client.lookupFolders(missing) }.getOrDefault(emptyList())
+                    state = st.copy(notes = notes, folders = folders)
+                }
+                is ScreenState.Detail -> {
+                    val mine = noteChanges.firstOrNull { it.record.recordName == st.record.recordName }
+                    val fresh = mine?.record?.takeIf {
+                        !mine.deleted && it.recordChangeTag != st.record.recordChangeTag &&
+                            it.rawFields.containsKey("TextDataEncrypted")
+                    }
+                    if (mine != null && (mine.deleted || noteSummaryOf(mine.record).deleted)) {
+                        lastSavedHint = "This note was deleted on another device."
+                    }
+                    state = st.copy(
+                        record = fresh ?: st.record,
+                        notesCache = patch(st.notesCache),
+                    )
+                }
+                else -> {}
+            }
+        } catch (e: SyncTokenExpiredException) {
+            Log.w(TAG, "sync token expired — full refresh", e)
+            zoneToken = null
+            val st = state
+            if (st is ScreenState.NotesList) runCatching {
+                val client = AppleNotesClient(httpClient, st.session)
+                val notes = client.fetchRecents(limit = 1000).filter { !it.deleted }
+                    .sortedByDescending { it.modificationTimestampMs ?: 0L }
+                zoneToken = client.lastSyncToken
+                val now = state
+                if (now is ScreenState.NotesList) state = now.copy(notes = notes)
+            }
+        } catch (e: SessionExpiredException) {
+            cookieReader.clearAuthCookies()
+            state = ScreenState.Login
+        } catch (e: Throwable) {
+            Log.w(TAG, "zone sync failed (will retry)", e)
+        } finally {
+            syncMutex.unlock()
+        }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(SyncConfig.zonePollMs)
+            if (SyncConfig.periodicSync &&
+                lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+            ) syncOnce()
+        }
+    }
+    DisposableEffect(lifecycleOwner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) scope.launch { syncOnce() }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
     when (val s = state) {
@@ -429,6 +552,7 @@ fun AppleNotesApp() {
                     val notes = client.fetchRecents(limit = 1000)
                         .filter { !it.deleted }
                         .sortedByDescending { it.modificationTimestampMs ?: 0L }
+                    client.lastSyncToken?.let { zoneToken = it }
                     val folderIds = notes.mapNotNull { it.folderRecordName }.toSet()
                     val folders = runCatching { client.lookupFolders(folderIds) }.getOrElse { s.folders }
                     val current = state
@@ -450,24 +574,8 @@ fun AppleNotesApp() {
             }
         }
         val refresh: () -> Unit = { runRefresh(true) }
-        // Keep the list current without the user pulling: on arrival, when
-        // the app returns to the foreground, and every 60s while visible.
-        LaunchedEffect(Unit) {
-            runRefresh(false)
-            while (true) {
-                delay(60_000)
-                if (lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                    runRefresh(false)
-                }
-            }
-        }
-        DisposableEffect(lifecycleOwner) {
-            val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
-                if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) runRefresh(false)
-            }
-            lifecycleOwner.lifecycle.addObserver(obs)
-            onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
-        }
+        // Fallback when there's no sync token yet: one quiet full refresh on arrival.
+        LaunchedEffect(Unit) { if (zoneToken == null) runRefresh(false) }
         val signOut: () -> Unit = {
             cookieReader.clearAuthCookies()
             state = ScreenState.Login
@@ -512,36 +620,41 @@ fun AppleNotesApp() {
         is ScreenState.Detail -> NoteDetailScreen(
             record = s.record,
             editorKey = s.editorKey,
-            onCheckRemote = {
-                // Pull the latest version of the open note (Mac / iPhone
-                // edits). Skipped while saving; discarded if a save started
-                // meanwhile, so a stale read never replaces a newer record.
-                val cur = state as? ScreenState.Detail
-                if (cur != null && cur.editorKey == s.editorKey && cur.record.recordChangeTag != null && !saving) {
-                    val gen = saveGeneration
-                    val fresh = runCatching {
-                        AppleNotesClient(httpClient, cur.session).lookupNote(cur.record.recordName)
-                    }.getOrNull()
-                    val now = state as? ScreenState.Detail
-                    if (fresh != null && fresh.recordChangeTag != null &&
-                        fresh.recordChangeTag != cur.record.recordChangeTag &&
-                        !saving && gen == saveGeneration &&
-                        now != null && now.editorKey == cur.editorKey &&
-                        now.record.recordChangeTag == cur.record.recordChangeTag
-                    ) {
-                        Log.i(TAG, "remote change on open note ${fresh.recordName}")
-                        val body = fresh.stringField("TextDataEncrypted")
-                            ?.let { NoteBodyEditor.readVisibleTextFromBase64(it) }
-                        val patched = if (body == null) now.notesCache else {
-                            val (t, sn) = computeTitleAndSnippet(body)
-                            now.notesCache.map {
-                                if (it.recordName == fresh.recordName) it.copy(
-                                    title = t, snippet = sn,
-                                    modificationTimestampMs = System.currentTimeMillis(),
-                                ) else it
+            onCheckRemote = { syncOnce() },
+            folders = s.folders,
+            inTrash = s.record.rawFields["Folder"]?.let(::extractReferenceRecordName) == TRASH_RECORD_NAME,
+            onMoveTo = { target ->
+                scope.launch {
+                    if (s.record.recordChangeTag == null) {
+                        // Unsaved draft: nothing in iCloud to move/delete.
+                        state = ScreenState.NotesList(s.session, s.notesCache, s.folders, s.selectedFolder)
+                        return@launch
+                    }
+                    saveMutex.withLock {
+                        saving = true
+                        saveGeneration++
+                        val cur = (state as? ScreenState.Detail)?.takeIf { it.editorKey == s.editorKey } ?: s
+                        try {
+                            val moved = AppleNotesClient(httpClient, cur.session).moveNote(cur.record, target)
+                            val patched = cur.notesCache.map {
+                                if (it.recordName == moved.recordName) it.copy(folderRecordName = target) else it
                             }
+                            state = if (target == TRASH_RECORD_NAME) {
+                                // Deleted → back to the list, like Apple Notes.
+                                ScreenState.NotesList(cur.session, patched, cur.folders, cur.selectedFolder)
+                            } else {
+                                lastSavedHint = "Moved to ${folderDisplayName(target, cur.folders)}"
+                                cur.copy(record = moved, notesCache = patched)
+                            }
+                        } catch (e: SessionExpiredException) {
+                            cookieReader.clearAuthCookies()
+                            state = ScreenState.Login
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "move failed", e)
+                            lastSavedHint = "Couldn't move the note: ${e.message}".take(160)
+                        } finally {
+                            saving = false
                         }
-                        state = now.copy(record = fresh, notesCache = patched)
                     }
                 }
             },
@@ -779,6 +892,8 @@ fun AppleNotesApp() {
                         state = ScreenState.NotesList(s.session, s.notesCache, s.folders, s.selectedFolder)
                         return@launch
                     }
+                    // Permanent delete (only offered inside Recently Deleted;
+                    // a normal Delete moves the note there via onMoveTo).
                     state = ScreenState.Loading("Deleting…")
                     state = try {
                         val tag = s.record.recordChangeTag!!
@@ -881,6 +996,9 @@ private fun NoteDetailScreen(
     record: NoteRecord,
     editorKey: String = record.recordName,
     onCheckRemote: suspend () -> Unit = {},
+    folders: List<FolderSummary> = emptyList(),
+    inTrash: Boolean = false,
+    onMoveTo: (String) -> Unit = {},
     backLabel: String,
     onBack: () -> Unit,
     onSave: (newBody: String, isPureAppend: Boolean, alsoExit: Boolean, newSpans: List<NoteBodyEditor.AttrSpan>?) -> Unit,
@@ -1141,6 +1259,7 @@ private fun NoteDetailScreen(
     }
 
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showMoveDialog by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
 
     // Auto-save on lifecycle ON_PAUSE (app backgrounded, screen turns off,
@@ -1166,29 +1285,8 @@ private fun NoteDetailScreen(
         if (!isModified || saving) return@LaunchedEffect
         if (record.recordChangeTag == null && fullBodyForSave.isBlank()) return@LaunchedEffect
         if (fullBodyForSave == submittedBody && spansDraft == submittedSpans) return@LaunchedEffect
-        delay(1200)
+        delay(SyncConfig.autosaveDelayMs)
         save(fullBodyForSave, isPureAppend, false, spansDraft)
-    }
-
-    // Pick up edits made on other devices while this note is open: on return
-    // to the app and every 8s while visible.
-    val checkScope = rememberCoroutineScope()
-    LaunchedEffect(editorKey) {
-        while (true) {
-            delay(8_000)
-            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                runCatching { onCheckRemote() }
-            }
-        }
-    }
-    DisposableEffect(lifecycleOwner, editorKey) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                checkScope.launch { runCatching { onCheckRemote() } }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val onBackOrSave: () -> Unit = {
@@ -1302,13 +1400,37 @@ private fun NoteDetailScreen(
                             onDismissRequest = { menuOpen = false },
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
-                            DropdownMenuItem(
-                                text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
-                                trailingIcon = {
-                                    Icon(Icons.Outlined.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                                },
-                                onClick = { menuOpen = false; showDeleteDialog = true },
-                            )
+                            if (inTrash) {
+                                DropdownMenuItem(
+                                    text = { Text("Recover") },
+                                    trailingIcon = { Icon(Icons.Outlined.Restore, contentDescription = null) },
+                                    onClick = { menuOpen = false; onMoveTo(DEFAULT_FOLDER_RECORD_NAME) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete Permanently", color = MaterialTheme.colorScheme.error) },
+                                    trailingIcon = {
+                                        Icon(Icons.Outlined.DeleteForever, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                                    },
+                                    onClick = { menuOpen = false; showDeleteDialog = true },
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = { Text("Move to Folder…") },
+                                    trailingIcon = { Icon(Icons.Outlined.DriveFileMove, contentDescription = null) },
+                                    onClick = { menuOpen = false; showMoveDialog = true },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                                    trailingIcon = {
+                                        Icon(Icons.Outlined.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                                    },
+                                    onClick = {
+                                        // Recoverable (Recently Deleted), so no confirmation — like Apple Notes.
+                                        menuOpen = false
+                                        onMoveTo(TRASH_RECORD_NAME)
+                                    },
+                                )
+                            }
                         }
                     }
                     if (editing || isModified) {
@@ -1521,14 +1643,48 @@ private fun NoteDetailScreen(
         )
     }
 
+    if (showMoveDialog) {
+        val currentFolder = record.rawFields["Folder"]?.let(::extractReferenceRecordName)
+        val targets = folders.filter { !it.isTrash && it.recordName != currentFolder }
+            .sortedWith(compareBy<FolderSummary>({ !it.isDefault }, { (it.displayName ?: "").lowercase() }))
+        AlertDialog(
+            onDismissRequest = { showMoveDialog = false },
+            title = { Text("Move to Folder") },
+            text = {
+                Column {
+                    if (targets.isEmpty()) Text("No other folders.")
+                    for (f in targets) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showMoveDialog = false
+                                    // Persist pending edits first; saves and moves are queued in order.
+                                    if (isModified) save(fullBodyForSave, isPureAppend, false, spansDraft)
+                                    onMoveTo(f.recordName)
+                                }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Outlined.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(12.dp))
+                            Text(f.displayName ?: if (f.isDefault) "Notes" else "Folder")
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showMoveDialog = false }) { Text("Cancel") } },
+        )
+    }
+
     if (showDeleteDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
-            title = { Text("Delete this note?") },
-            text = { Text("This moves the note to Recently Deleted in iCloud Notes.") },
+            title = { Text("Delete permanently?") },
+            text = { Text("This note will be erased from iCloud on all your devices. This can't be undone.") },
             confirmButton = {
                 TextButton(onClick = { showDeleteDialog = false; onDelete() }) {
-                    Text("Delete")
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
