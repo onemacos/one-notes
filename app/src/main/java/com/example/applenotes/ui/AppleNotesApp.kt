@@ -286,7 +286,14 @@ fun AppleNotesApp(
         // Load (or generate on first run) our stable per-device replica UUID.
         // Same UUID for every note we ever edit on this install; getting a
         // fresh one every session would burn through Apple's per-note replica cap.
-        val uuid = DeviceIdentity.getOrCreate(context)
+        val uuid = runCatching { DeviceIdentity.getOrCreate(context) }.getOrElse { e ->
+            // Storage unavailable: use a session-only id rather than failing
+            // to start. (Normally the id is persisted so this device is one
+            // stable replica in the note CRDT.)
+            Log.w(TAG, "device identity store failed; using temporary id", e)
+            ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+                .also { it[6] = ((it[6].toInt() and 0x0F) or 0x40).toByte(); it[8] = ((it[8].toInt() and 0x3F) or 0x80).toByte() }
+        }
         ourReplicaUuid = uuid
         Log.i(TAG, "device replica uuid=${DeviceIdentity.hexEncode(uuid)}")
     }
