@@ -351,6 +351,7 @@ fun AppleNotesApp(
 
     LaunchedEffect(Unit) {
         // On launch, check for existing session cookies and try to restore.
+        Log.i(TAG, "launch: signed-in cookie present=${cookieReader.hasAuthToken()}")
         state = if (cookieReader.hasAuthToken()) {
             ScreenState.Loading("Restoring session…").also {
                 scope.launch { state = bootstrap() }
