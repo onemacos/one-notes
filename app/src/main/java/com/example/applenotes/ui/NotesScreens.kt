@@ -33,6 +33,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -235,15 +236,32 @@ internal fun NotesListScreen(
     onRefresh: () -> Unit,
     onCreateNote: () -> Unit,
     onSignOut: () -> Unit,
+    /** recordName → plain text of the note, for full-text search (may be partial). */
+    noteTexts: Map<String, String> = emptyMap(),
+    /** Called when the user starts searching, so note texts can be loaded. */
+    onSearchStarted: () -> Unit = {},
+    searchIndexing: Boolean = false,
+    /** Non-null when syncing with iCloud is currently failing. */
+    syncStatus: String? = null,
 ) {
     var query by remember { mutableStateOf("") }
+    LaunchedEffect(query.isNotBlank()) { if (query.isNotBlank()) onSearchStarted() }
     val folderName = remember(selectedFolder, folders) { folderDisplayName(selectedFolder, folders) }
     val notesInFolder = remember(allNotes, selectedFolder) { notesIn(allNotes, selectedFolder) }
-    val filtered = remember(notesInFolder, query) {
-        if (query.isBlank()) notesInFolder
-        else notesInFolder.filter {
-            (it.title?.contains(query.trim(), ignoreCase = true) == true) ||
-                (it.snippet?.contains(query.trim(), ignoreCase = true) == true)
+    // Like Apple Notes, a search covers every note (not just this folder)
+    // and the full text, not only the title/preview line. Recently Deleted is
+    // only searched when you're in it.
+    val filtered = remember(notesInFolder, allNotes, query, noteTexts) {
+        val q = query.trim()
+        if (q.isEmpty()) notesInFolder
+        else {
+            val pool = if (selectedFolder == TRASH_RECORD_NAME) notesInFolder
+                else allNotes.filter { it.folderRecordName != TRASH_RECORD_NAME }
+            pool.filter {
+                (it.title?.contains(q, ignoreCase = true) == true) ||
+                    (it.snippet?.contains(q, ignoreCase = true) == true) ||
+                    (noteTexts[it.recordName]?.contains(q, ignoreCase = true) == true)
+            }
         }
     }
     // Group into Apple's date buckets. `filtered` is already newest-first, so
@@ -275,7 +293,7 @@ internal fun NotesListScreen(
         bottomBar = {
             val n = notesInFolder.size
             AppleBottomToolbar(
-                caption = if (n == 1) "1 Note" else "$n Notes",
+                caption = (if (n == 1) "1 Note" else "$n Notes") + (syncStatus?.let { " · $it" } ?: ""),
                 trailing = {
                     if (selectedFolder != TRASH_RECORD_NAME) {
                         AppleBarButton(icon = Icons.Outlined.EditNote, contentDescription = "New note", onClick = onCreateNote)
@@ -296,7 +314,17 @@ internal fun NotesListScreen(
             ) {
                 item(key = "__title") { LargeTitle(folderName) }
                 item(key = "__search") { AppleSearchField(query, { query = it }) }
-                if (filtered.isEmpty()) {
+                if (query.isNotBlank() && searchIndexing) {
+                    item(key = "__indexing") {
+                        Text(
+                            "Searching note contents…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                if (filtered.isEmpty() && !(query.isNotBlank() && searchIndexing)) {
                     item(key = "__empty") { EmptyNotesState(filtering = query.isNotBlank()) }
                 }
                 for ((label, notes) in sections) {
@@ -308,7 +336,7 @@ internal fun NotesListScreen(
                             count = notes.size,
                             query = query,
                             highlight = highlight,
-                            folderName = if (selectedFolder == null) folderNames[note.folderRecordName] else null,
+                            folderName = if (selectedFolder == null || query.isNotBlank()) folderNames[note.folderRecordName] else null,
                             onClick = { onSelect(note) },
                         )
                     }

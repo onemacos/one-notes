@@ -75,6 +75,7 @@ android {
 
     testOptions {
       unitTests.isReturnDefaultValues = true
+      unitTests.isIncludeAndroidResources = true
     }
 }
 
@@ -119,6 +120,14 @@ dependencies {
   // Local tests: jUnit, coroutines, Android runner
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
+  // End-to-end UI tests on the JVM: Robolectric + Compose test + a fake
+  // iCloud behind Ktor's MockEngine (see app/src/test/.../e2e).
+  testImplementation(composeBom)
+  testImplementation(libs.robolectric)
+  testImplementation(libs.androidx.compose.ui.test.junit4)
+  testImplementation(libs.androidx.test.core)
+  testImplementation(libs.androidx.test.ext.junit)
+  testImplementation(libs.ktor.client.mock)
 
   // Instrumented tests: jUnit rules and runners
   androidTestImplementation(libs.androidx.test.core)
@@ -135,7 +144,7 @@ dependencies {
 // Full stack traces for failing unit tests in CI logs.
 tasks.withType<Test>().configureEach {
     testLogging {
-        events("failed")
+        events("passed", "skipped", "failed")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
         showStandardStreams = false
     }

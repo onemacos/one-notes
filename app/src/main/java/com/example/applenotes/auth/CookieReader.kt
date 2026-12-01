@@ -16,11 +16,27 @@ import io.ktor.http.HttpHeaders
  * sign-in and dropped the rotations, so the session silently went stale and
  * the user got bounced back to login.
  */
-class CookieReader {
-    fun cookieHeader(): String? {
+/** Where cookies live. Production = the WebView jar; tests swap in memory. */
+interface CookieStore {
+    fun getCookie(url: String): String?
+    fun setCookie(url: String, rawSetCookie: String)
+    fun flush()
+    fun clear()
+}
+
+object WebViewCookieStore : CookieStore {
+    override fun getCookie(url: String): String? = CookieManager.getInstance().getCookie(url)
+    override fun setCookie(url: String, rawSetCookie: String) = CookieManager.getInstance().setCookie(url, rawSetCookie)
+    override fun flush() = CookieManager.getInstance().flush()
+    override fun clear() {
         val mgr = CookieManager.getInstance()
-        return mgr.getCookie(ICLOUD_ORIGIN)?.takeIf { it.isNotBlank() }
+        mgr.removeAllCookies(null)
+        mgr.flush()
     }
+}
+
+class CookieReader {
+    fun cookieHeader(): String? = store.getCookie(ICLOUD_ORIGIN)?.takeIf { it.isNotBlank() }
 
     fun cookieMap(): Map<String, String> {
         val header = cookieHeader() ?: return emptyMap()
@@ -37,27 +53,25 @@ class CookieReader {
     fun absorb(response: HttpResponse) {
         val raws = response.headers.getAll(HttpHeaders.SetCookie).orEmpty()
         if (raws.isEmpty()) return
-        val mgr = CookieManager.getInstance()
         val url = response.request.url.toString()
         for (raw in raws) {
             // Pass the header through verbatim: Apple's token values contain
             // quotes/colons that a parse → re-render round trip can mangle.
-            mgr.setCookie(url, raw)
+            store.setCookie(url, raw)
         }
-        mgr.flush()
+        store.flush()
         Log.i("AppleNotesAuth", "absorbed ${raws.size} Set-Cookie from ${response.request.url.host}: " +
             raws.joinToString { it.substringBefore('=') })
     }
 
-    fun flush() = CookieManager.getInstance().flush()
+    fun flush() = store.flush()
 
-    fun clearAuthCookies() {
-        val mgr = CookieManager.getInstance()
-        mgr.removeAllCookies(null)
-        mgr.flush()
-    }
+    fun clearAuthCookies() = store.clear()
 
     companion object {
+        /** Replaced in tests with an in-memory store. */
+        @Volatile var store: CookieStore = WebViewCookieStore
+
         const val ICLOUD_ORIGIN = "https://www.icloud.com"
         const val AUTH_TOKEN = "X-APPLE-WEBAUTH-TOKEN"
     }
