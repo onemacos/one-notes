@@ -243,6 +243,10 @@ fun AppleNotesApp(
     val httpClient = remember { httpClientFactory() }
     // Current CloudKit zone sync token; zone-changes pulls start from here.
     var zoneToken by remember { mutableStateOf<String?>(null) }
+    // Full-text search index: recordName → note text. Filled on first search
+    // (batched lookups), on opening a note, and from zone changes.
+    var noteTexts by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var searchIndexing by remember { mutableStateOf(false) }
 
     var state by remember { mutableStateOf<ScreenState>(ScreenState.Splash) }
     var saving by remember { mutableStateOf(false) }
@@ -392,6 +396,17 @@ fun AppleNotesApp(
             zoneToken = tok
             val noteChanges = changed.filter { it.record.recordType == "Note" || it.deleted }
             if (noteChanges.isEmpty()) return
+            // Keep the search index current.
+            if (noteTexts.isNotEmpty()) {
+                val updated = noteTexts.toMutableMap()
+                for (c in noteChanges) {
+                    if (c.deleted) updated.remove(c.record.recordName)
+                    else c.record.stringField("TextDataEncrypted")
+                        ?.let { NoteBodyEditor.readVisibleTextFromBase64(it) }
+                        ?.let { updated[c.record.recordName] = it }
+                }
+                noteTexts = updated
+            }
             fun patch(list: List<NoteSummary>): List<NoteSummary> {
                 val byName = LinkedHashMap<String, NoteSummary>()
                 list.forEach { byName[it.recordName] = it }
@@ -622,6 +637,26 @@ fun AppleNotesApp(
                 onRefresh = refresh,
                 onCreateNote = createNote,
                 onSignOut = signOut,
+                noteTexts = noteTexts,
+                searchIndexing = searchIndexing,
+                onSearchStarted = {
+                    val missing = s.notes.map { it.recordName }.filter { it !in noteTexts }
+                    if (missing.isNotEmpty() && !searchIndexing) scope.launch {
+                        searchIndexing = true
+                        try {
+                            val client = AppleNotesClient(httpClient, s.session)
+                            // Newest first, so likely hits arrive early.
+                            for (chunk in missing.chunked(100)) {
+                                val got = client.fetchNoteTexts(chunk)
+                                noteTexts = noteTexts + got
+                            }
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "search indexing failed", e)
+                        } finally {
+                            searchIndexing = false
+                        }
+                    }
+                },
             )
         }
         }

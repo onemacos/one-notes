@@ -163,8 +163,12 @@ class AppEndToEndTest {
     @Test
     fun searchFiltersNotes() {
         launch()
+        // "eggs" is on line 3 — only found by full-text search.
         rule.onAllNodes(hasSetTextAction())[0].performTextInput("eggs")
         eventually("only Shopping matches") { shown("Shopping") && !shown("Trip") }
+        // Search covers all folders, like Apple Notes: "beta" is in Work/Plan.
+        rule.onAllNodes(hasSetTextAction())[0].performTextReplacement("beta")
+        eventually("note from another folder found") { shown("Plan") && !shown("Shopping") }
     }
 
     @Test

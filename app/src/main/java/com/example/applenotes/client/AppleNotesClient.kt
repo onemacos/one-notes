@@ -388,6 +388,30 @@ class AppleNotesClient(
     }
 
     /**
+     * Plain text of many notes at once (for full-text search): records/lookup
+     * restricted to TextDataEncrypted, in batches. Notes that can't be read
+     * are skipped.
+     */
+    suspend fun fetchNoteTexts(recordNames: List<String>, batchSize: Int = 100): Map<String, String> {
+        val out = HashMap<String, String>()
+        for (batch in recordNames.chunked(batchSize)) {
+            val payload: JsonObject = buildJsonObject {
+                put("zoneID", buildJsonObject { put("zoneName", "Notes") })
+                putJsonArray("records") { batch.forEach { rn -> add(buildJsonObject { put("recordName", rn) }) } }
+                putJsonArray("desiredKeys") { add(JsonPrimitive("TextDataEncrypted")) }
+            }
+            val (status, raw) = postJson("/records/lookup", payload)
+            if (status !in 200..299) error("CloudKit text lookup HTTP $status: ${raw.take(300)}")
+            for (r in LENIENT_JSON.decodeFromString(QueryResponse.serializer(), raw).records.orEmpty()) {
+                val rn = r.recordName ?: continue
+                val b64 = r.fields?.get("TextDataEncrypted")?.let(::extractStringValue) ?: continue
+                NoteBodyEditor.readVisibleTextFromBase64(b64)?.let { out[rn] = it }
+            }
+        }
+        return out
+    }
+
+    /**
      * Everything that changed in the Notes zone since [syncToken] (iCloud.com's
      * live-sync mechanism). Returns full records for changed Notes,
      * Attachments, etc., plus the next token. Throws
